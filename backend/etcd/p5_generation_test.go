@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,11 @@ import (
 	"github.com/aetomala/worklease/backend"
 	wletcd "github.com/aetomala/worklease/backend/etcd"
 )
+
+func testdataDir() string {
+	_, thisFile, _, _ := runtime.Caller(0)
+	return filepath.Dir(thisFile)
+}
 
 var _ = Describe("P-5: Generation number round-trip across snapshot/restore", func() {
 	It("new tokens exceed all pre-restore tokens after --bump-revision 1000", func() {
@@ -71,9 +77,10 @@ var _ = Describe("P-5: Generation number round-trip across snapshot/restore", fu
 		Expect(err).NotTo(HaveOccurred())
 
 		// ===== STEP 3: Stop and Remove Cluster =====
+		composePath := filepath.Join(testdataDir(), "docker-compose.yml")
+
 		_, err = run("compose-down",
-			"docker-compose", "-f",
-			"/Users/aetomala/projects/worklease/backend/etcd/docker-compose.yml",
+			"docker-compose", "-f", composePath,
 			"down")
 		Expect(err).NotTo(HaveOccurred())
 
@@ -210,8 +217,7 @@ var _ = Describe("P-5: Generation number round-trip across snapshot/restore", fu
 		_, _ = run("compose-down-restored",
 			"docker-compose", "-f", restoreComposePath, "down")
 		_, _ = run("compose-up-original",
-			"docker-compose", "-f",
-			"/Users/aetomala/projects/worklease/backend/etcd/docker-compose.yml",
+			"docker-compose", "-f", composePath,
 			"up", "-d")
 	})
 })

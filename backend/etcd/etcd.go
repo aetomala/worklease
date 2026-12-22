@@ -14,6 +14,8 @@ import (
 	"github.com/aetomala/worklease/backend"
 )
 
+var errConflict = errors.New("concurrent modification — retry")
+
 const (
 	minLeaseTTL = 2 // etcd minimum effective TTL in seconds (probe B-1)
 
@@ -203,14 +205,26 @@ func (eb *etcdBackend) Acquire(ctx context.Context, workID, holderID string, ttl
 		return backend.LeaseRecord{}, fmt.Errorf("etcd: Acquire: marshal record: %w", err)
 	}
 
-	// ===== STEP 4: CAS — live key must not exist =====
+	// ===== STEP 4: CAS — live key absent and fence unchanged since read =====
+	casConditions := []clientv3.Cmp{
+		clientv3.Compare(clientv3.CreateRevision(liveKey), "=", 0),
+	}
+	if len(fenceKvs) > 0 {
+		casConditions = append(casConditions,
+			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", fenceKvs[0].ModRevision))
+	} else {
+		casConditions = append(casConditions,
+			clientv3.Compare(clientv3.CreateRevision(fenceKey), "=", 0))
+	}
+
 	txnResp, err := eb.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.CreateRevision(liveKey), "=", 0)).
+		If(casConditions...).
 		Then(
 			clientv3.OpPut(fenceKey, holderID),
 			clientv3.OpPut(liveKey, holderID, clientv3.WithLease(grant.ID)),
 			clientv3.OpPut(recordKey, string(recBytes)),
 		).
+		Else(clientv3.OpGet(liveKey)).
 		Commit()
 	if err != nil {
 		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
@@ -219,7 +233,11 @@ func (eb *etcdBackend) Acquire(ctx context.Context, workID, holderID string, ttl
 
 	if !txnResp.Succeeded {
 		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return backend.LeaseRecord{}, backend.ErrLeaseHeld
+		liveKvs := txnResp.Responses[0].GetResponseRange().Kvs
+		if len(liveKvs) > 0 {
+			return backend.LeaseRecord{}, backend.ErrLeaseHeld
+		}
+		return backend.LeaseRecord{}, fmt.Errorf("etcd: Acquire: %w", errConflict)
 	}
 
 	// ===== STEP 5: Store Lease ID =====
@@ -313,6 +331,11 @@ func (eb *etcdBackend) Checkpoint(ctx context.Context, record backend.LeaseRecor
 	}
 
 	// ===== STEP 5: CAS Write — Fence Must Still Match =====
+	// Known spike limitation: if Release commits between STEP 1 and this CAS,
+	// this write recreates the live key and clears the exit mode, undoing the
+	// Release. The library serializes Checkpoint and Release per work ID, so
+	// this race does not occur in documented usage. Production fix: add record
+	// ModRevision to both Checkpoint and Release CAS conditions.
 	writeResp, err := eb.client.Txn(ctx).
 		If(
 			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
@@ -357,7 +380,7 @@ func (eb *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, tt
 	fenceKey := eb.fenceKey(record.WorkID)
 	liveKey := eb.liveKey(record.WorkID)
 
-	// ===== STEP 1: Verify Fence and Live Key Existence =====
+	// ===== STEP 1: Verify Fence and Check Live Key =====
 	resp, err := eb.client.Txn(ctx).
 		If(
 			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
@@ -379,18 +402,37 @@ func (eb *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, tt
 		return backend.ErrLeaseExpired
 	}
 
-	// ===== STEP 2: KeepAlive =====
-	leaseID, ok := eb.getLeaseID(record.WorkID)
-	if !ok {
-		return backend.ErrLeaseExpired
+	// ===== STEP 2: Grant New Lease with Requested TTL =====
+	grant, err := eb.client.Grant(ctx, clampTTL(ttl))
+	if err != nil {
+		return wrapCtx("Renew", err, ctx)
 	}
 
-	_, err = eb.client.KeepAliveOnce(ctx, leaseID)
+	// ===== STEP 3: CAS — Reattach Live Key to New Lease =====
+	writeResp, err := eb.client.Txn(ctx).
+		If(
+			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
+			clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
+		).
+		Then(
+			clientv3.OpPut(liveKey, record.HolderID, clientv3.WithLease(grant.ID)),
+		).
+		Commit()
 	if err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("etcd: Renew: %w", ctx.Err())
-		}
-		return backend.ErrLeaseExpired
+		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
+		return wrapCtx("Renew", err, ctx)
+	}
+
+	if !writeResp.Succeeded {
+		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
+		return backend.ErrFenced
+	}
+
+	// ===== STEP 4: Swap Lease — Revoke Old, Store New =====
+	oldID, hadOld := eb.getLeaseID(record.WorkID)
+	eb.setLeaseID(record.WorkID, grant.ID)
+	if hadOld {
+		eb.client.Revoke(ctx, oldID) //nolint:errcheck
 	}
 
 	return nil
@@ -412,6 +454,11 @@ func (eb *etcdBackend) Release(ctx context.Context, record backend.LeaseRecord, 
 	liveKey := eb.liveKey(record.WorkID)
 
 	// ===== STEP 1: Read Record for Prev Info =====
+	// Known spike limitation: a concurrent Checkpoint between this Get and the
+	// CAS in STEP 3 can write newer state that Release then overwrites. The
+	// library serializes Checkpoint and Release per work ID, so this race does
+	// not occur in documented usage. Production fix: add record ModRevision to
+	// the CAS or split the record into separate keys.
 	getResp, err := eb.client.Get(ctx, recordKey)
 	if err != nil {
 		return wrapCtx("Release", err, ctx)
