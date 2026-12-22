@@ -617,8 +617,12 @@ func (eb *etcdBackend) Sweep(ctx context.Context, opts backend.SweepOptions) (in
 			continue
 		}
 
-		// ===== STEP 3: Delete All Keys for This Work ID =====
-		_, err = eb.client.Txn(ctx).
+		// ===== STEP 3: CAS Delete — Fence Unchanged and Live Still Absent =====
+		delResp, err := eb.client.Txn(ctx).
+			If(
+				clientv3.Compare(clientv3.ModRevision(string(fenceKv.Key)), "=", fenceKv.ModRevision),
+				clientv3.Compare(clientv3.CreateRevision(liveKey), "=", 0),
+			).
 			Then(
 				clientv3.OpDelete(string(fenceKv.Key)),
 				clientv3.OpDelete(recordKey),
@@ -626,6 +630,9 @@ func (eb *etcdBackend) Sweep(ctx context.Context, opts backend.SweepOptions) (in
 			).Commit()
 		if err != nil {
 			return deleted, wrapCtx("Sweep", err, ctx)
+		}
+		if !delResp.Succeeded {
+			continue
 		}
 
 		if leaseID, ok := eb.getLeaseID(workID); ok {
