@@ -92,6 +92,11 @@ func clampTTL(ttl time.Duration) int64 {
 
 // ===== ExitMode Helpers =====
 
+// Known spike limitation: exitModeToString delegates to ExitMode.String() from
+// the backend package, while exitModeFromString matches against this package's
+// own constants. The two sets are decoupled — a change to backend's unexported
+// exit mode strings would silently break the round-trip. Production fix: export
+// a ParseExitMode function or the string constants from the backend package.
 func exitModeToString(m backend.ExitMode) string { return m.String() }
 
 func exitModeFromString(s string) backend.ExitMode {

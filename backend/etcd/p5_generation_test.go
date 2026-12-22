@@ -78,6 +78,17 @@ var _ = Describe("P-5: Generation number round-trip across snapshot/restore", fu
 
 		// ===== STEP 3: Stop and Remove Cluster =====
 		composePath := filepath.Join(testdataDir(), "docker-compose.yml")
+		var restoreComposePath string
+
+		DeferCleanup(func() {
+			if restoreComposePath != "" {
+				run("compose-down-restored",
+					"docker-compose", "-f", restoreComposePath, "down")
+			}
+			run("compose-up-original",
+				"docker-compose", "-f", composePath,
+				"up", "-d")
+		})
 
 		_, err = run("compose-down",
 			"docker-compose", "-f", composePath,
@@ -168,7 +179,7 @@ var _ = Describe("P-5: Generation number round-trip across snapshot/restore", fu
       - "2382:2379"
 `, workDir, workDir, workDir)
 
-		restoreComposePath := filepath.Join(workDir, "docker-compose.yml")
+		restoreComposePath = filepath.Join(workDir, "docker-compose.yml")
 		Expect(os.WriteFile(restoreComposePath, []byte(restoreCompose), 0644)).To(Succeed())
 
 		_, err = run("compose-up",
@@ -212,12 +223,5 @@ var _ = Describe("P-5: Generation number round-trip across snapshot/restore", fu
 			rec.FencingToken, maxTokenBefore)
 
 		_ = b2.Release(ctx, rec, backend.ExitFinished)
-
-		// ===== Cleanup: Restart original cluster =====
-		_, _ = run("compose-down-restored",
-			"docker-compose", "-f", restoreComposePath, "down")
-		_, _ = run("compose-up-original",
-			"docker-compose", "-f", composePath,
-			"up", "-d")
 	})
 })
