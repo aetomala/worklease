@@ -142,18 +142,29 @@ var _ = Describe("Backend (etcd)", func() {
 
 	// ===== Write Amplification (P-4) =====
 	Describe("P-4: Write amplification", func() {
-		It("measures etcd round-trips per Checkpoint", func() {
-			// Checkpoint does: 1 read txn + 1 Grant + 1 write txn + 1 Revoke(old)
-			// = 4 etcd round-trips per Checkpoint.
-			// With expired TTL: + 1 Revoke(new) = 5.
-			// Originally expected 3 (1 grant + 1 txn + 1 revoke), but the
-			// read-then-write pattern for exit-mode checking adds a read txn.
+		It("documents etcd round-trips per method using Grant + CAS + Revoke", func() {
+			GinkgoWriter.Println("Write amplification per Acquire call:")
+			GinkgoWriter.Println("  1 read txn (fence + record)")
+			GinkgoWriter.Println("  1 lease Grant")
+			GinkgoWriter.Println("  1 write txn (Put fence + Put live + Put record)")
+			GinkgoWriter.Println("  Total: 3 round-trips (+ 1 Revoke if reacquiring old lease)")
+			GinkgoWriter.Println("  With expired TTL: + 1 Revoke(new) = 4-5")
+			GinkgoWriter.Println("")
 			GinkgoWriter.Println("Write amplification per Checkpoint call:")
 			GinkgoWriter.Println("  1 read txn (fence CAS + record read)")
 			GinkgoWriter.Println("  1 lease Grant")
-			GinkgoWriter.Println("  1 write txn (2 ops: Put record + Put live)")
-			GinkgoWriter.Println("  1 Revoke (old lease, deferred)")
-			GinkgoWriter.Println("  Total: 4 etcd round-trips")
+			GinkgoWriter.Println("  1 write txn (Put record + Put live)")
+			GinkgoWriter.Println("  1 Revoke (old lease)")
+			GinkgoWriter.Println("  Total: 4 round-trips")
+			GinkgoWriter.Println("  With expired TTL: + 1 Revoke(new) = 5")
+			GinkgoWriter.Println("")
+			GinkgoWriter.Println("Write amplification per Renew call:")
+			GinkgoWriter.Println("  1 read txn (fence CAS + live key read)")
+			GinkgoWriter.Println("  1 lease Grant")
+			GinkgoWriter.Println("  1 write txn (Put live)")
+			GinkgoWriter.Println("  1 Revoke (old lease)")
+			GinkgoWriter.Println("  Total: 4 round-trips")
+			GinkgoWriter.Println("  With expired TTL: + 1 Revoke(new) = 5")
 		})
 	})
 })

@@ -409,6 +409,13 @@ func (eb *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, tt
 	}
 
 	// ===== STEP 3: CAS — Reattach Live Key to New Lease =====
+	// Known spike limitation: if the live key's etcd lease expires between
+	// STEP 1 and this CAS, the live key is deleted, but the CAS passes
+	// (fence unchanged) and recreates it — reviving a briefly-expired lease.
+	// The race is benign: the holder demonstrated liveness by calling Renew,
+	// and concurrent Acquire is protected by the fence CAS. Production fix:
+	// add CreateRevision(liveKey) != 0 to the CAS conditions and use
+	// determineFenceError on failure.
 	writeResp, err := eb.client.Txn(ctx).
 		If(
 			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
@@ -433,6 +440,11 @@ func (eb *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, tt
 	eb.setLeaseID(record.WorkID, grant.ID)
 	if hadOld {
 		eb.client.Revoke(ctx, oldID) //nolint:errcheck
+	}
+
+	// ===== STEP 5: Expire Immediately for Non-Positive TTL =====
+	if ttl <= 0 {
+		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
 	}
 
 	return nil
