@@ -143,7 +143,7 @@ jobs:
           exit 1
 
       - name: Test (race)
-        run: go test -race -v ./backend/etcd/...
+        run: go test -race ./backend/etcd/...
 
   build-examples:
     name: Build examples
