@@ -13,11 +13,16 @@ import (
 	"github.com/aetomala/worklease/backend"
 	"github.com/aetomala/worklease/backend/conformance"
 	"github.com/aetomala/worklease/backend/memory"
+	"github.com/aetomala/worklease/internal/overlap"
 )
 
-var _ = Describe("conformance", conformance.RunSuite(func() backend.Backend {
+func newCleanBackend() backend.Backend {
 	return memory.New()
-}))
+}
+
+var _ = Describe("conformance", conformance.RunSuite(newCleanBackend))
+
+var _ = Describe("overlapping calls", overlap.RunSuite(newCleanBackend))
 
 type fakeClock struct {
 	now time.Time
