@@ -9,10 +9,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `backend/etcd`: a production backend for etcd, created with `etcd.New(client, opts...)` and `etcd.WithPrefix` (#166). It passes the same conformance suite as the PostgreSQL backend. The module's `go.mod` now requires `go.etcd.io/etcd/client/v3` v3.7.5, which brings gRPC and protobuf; a program that does not import `backend/etcd` does not compile them.
+
 ### Changed
 
 - CI: a new job runs the `backend/etcd` suite on etcd 3.5, 3.6 and 3.7 (#166).
 - Go toolchain directive bumped from go1.26.10 to go1.26.12 for GO-2026-7052, GO-2026-7051 and GO-2026-6859, reachable standard-library vulnerabilities fixed in go1.26.11 and go1.26.12. The `go 1.26.0` line is unchanged.
+- Tests: specs for calls that overlap on one work ID, such as `Renew` with `Release`, run on the memory, PostgreSQL and etcd backends (#166). The specs in `backend/conformance` are unchanged.
 
 ---
 

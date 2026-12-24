@@ -245,8 +245,10 @@ func (t Token) FencingToken() uint64 {
 }
 
 // ExpiresAt returns the lease expiry recorded at acquisition, as reported by the
-// backend's clock. It is not updated by Renew or Checkpoint. For a bound that
-// reflects renewals, call LeaseWindow with the renewal context.
+// backend. The PostgreSQL backend reads it from the database clock, and the etcd
+// backend computes it on the worker's clock. It is not updated by Renew or
+// Checkpoint. For a bound that reflects renewals, call LeaseWindow with the
+// renewal context.
 func (t Token) ExpiresAt() time.Time {
 	return t.expiresAt
 }

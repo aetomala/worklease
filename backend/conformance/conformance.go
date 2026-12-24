@@ -1,5 +1,5 @@
 // Package conformance provides a backend-agnostic Ginkgo specification that any
-// worklease backend must satisfy. It enforces memory-vs-Postgres parity
+// worklease backend must satisfy. It enforces parity between backends
 // structurally rather than discovering drift one bug at a time (ADR-0015).
 //
 // The suite is written for Ginkgo v2 and Gomega, and importing this package adds
@@ -20,8 +20,7 @@ import (
 
 // Lease TTLs used by the suite: a positive normalTTL keeps a lease live for a
 // spec, while a non-positive expiredTTL produces an already-expired record
-// without sleeping, so expiry is exercised identically across the in-memory and
-// PostgreSQL backends.
+// without sleeping, so expiry is exercised identically on every backend.
 const (
 	normalTTL  = 30 * time.Second
 	expiredTTL = -time.Second
@@ -35,8 +34,8 @@ const (
 //	}))
 //
 // newBackend is called once per spec in a BeforeEach to obtain a clean backend.
-// Expiry is exercised via non-positive TTL — no clock injection required. This
-// package imports only backend and worklease — never memory or postgres directly.
+// Expiry is exercised via non-positive TTL — no clock injection required. From
+// this module the package imports only backend, never a concrete backend.
 func RunSuite(newBackend func() backend.Backend) func() {
 	return func() {
 		var (
