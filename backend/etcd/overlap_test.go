@@ -676,6 +676,7 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			f.replyError = errLostReply
 			err := b.Renew(callCtx, rec, ttl)
 			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "error: %v", err)
+			Expect(err).To(MatchError(HavePrefix("etcd: Renew: ")))
 			Expect(err).To(MatchError(ContainSubstring("etcdserver: request timed out")))
 		})
 
