@@ -9,6 +9,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- CI: a new job runs the `backend/etcd` suite on etcd 3.5, 3.6 and 3.7 (#166).
+- Go toolchain directive bumped from go1.26.10 to go1.26.12 for GO-2026-7052, GO-2026-7051 and GO-2026-6859, reachable standard-library vulnerabilities fixed in go1.26.11 and go1.26.12. The `go 1.26.0` line is unchanged.
+
 ---
 
 ## [v1.0.1] — 2026-10-28

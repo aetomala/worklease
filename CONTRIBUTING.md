@@ -67,6 +67,18 @@ The same variable, `WORKLEASE_TEST_POSTGRES_DSN`, also runs the `integration/` s
 
 Both suites open `github.com/lib/pq` by default. Set `WORKLEASE_TEST_POSTGRES_DRIVER=pgx` to run them on `github.com/jackc/pgx/v5/stdlib` instead (`make test-pgx` does this, and `make ci` includes it); any value other than `postgres` or `pgx` fails the suite. CI runs both drivers.
 
+The etcd tests require a running etcd. Start one node and set `WORKLEASE_TEST_ETCD_ENDPOINTS`:
+
+```bash
+docker run -d --name worklease-etcd -p 2379:2379 \
+    -e ETCD_LISTEN_CLIENT_URLS=http://0.0.0.0:2379 \
+    -e ETCD_ADVERTISE_CLIENT_URLS=http://127.0.0.1:2379 \
+    quay.io/coreos/etcd:v3.7.5
+WORKLEASE_TEST_ETCD_ENDPOINTS=http://localhost:2379 go test -race ./backend/etcd/...
+```
+
+With `WORKLEASE_REQUIRE_ETCD` set, missing endpoints fail the suite instead of skipping its specs.
+
 ---
 
 ## Pull request guidelines
