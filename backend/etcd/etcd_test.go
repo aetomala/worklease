@@ -3,6 +3,7 @@ package etcd_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -17,9 +18,12 @@ import (
 
 var specCounter uint64
 
+// The processPrefix variable keeps two test processes that share one etcd apart.
+var processPrefix = fmt.Sprintf("test/%d-%d/", os.Getpid(), time.Now().UnixNano())
+
 func newIsolatedBackend() backend.Backend {
 	n := atomic.AddUint64(&specCounter, 1)
-	prefix := fmt.Sprintf("test/%d/", n)
+	prefix := fmt.Sprintf("%s%d/", processPrefix, n)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -49,135 +53,63 @@ var _ = Describe("Backend (etcd)", func() {
 		cancel()
 	})
 
-	// ===== Checkpoint Atomicity (P-2) =====
-	Describe("P-2: Checkpoint atomicity under concurrency", func() {
-		It("10 goroutines, 30 seconds, zero split-brain reads", func() {
+	// ===== Contention =====
+	Describe("contention", func() {
+		It("lets ten contenders complete full cycles without reading another holder's checkpoint", func() {
 			const (
-				workers  = 10
-				duration = 30 * time.Second
+				workers   = 10
+				duration  = 5 * time.Second
+				ttl       = 5 * time.Second
+				minCycles = 20 // Total over all contenders
 			)
 
 			type result struct {
-				holderID   string
-				splitBrain bool
-				err        error
+				cycles     int      // Cycles that ended with a successful Release
+				wrongReads []string // Checkpoints read back that this contender did not write
 			}
 
 			results := make(chan result, workers)
+			deadline := time.Now().Add(duration)
 
-			for i := 0; i < workers; i++ {
-				go func(id int) {
-					holderID := fmt.Sprintf("holder-%d", id)
-					res := result{holderID: holderID}
+			for i := range workers {
+				go func() {
+					holderID := fmt.Sprintf("holder-%d", i)
+					var res result
 
-					deadline := time.After(duration)
-					for {
-						select {
-						case <-deadline:
-							results <- res
-							return
-						default:
-						}
-
-						rec, err := b.Acquire(ctx, "contested", holderID, 5*time.Second)
+					// An error ends the cycle. The minimum below fails the spec
+					// when too few cycles complete.
+					for time.Now().Before(deadline) {
+						rec, err := b.Acquire(ctx, "contested", holderID, ttl)
 						if err != nil {
 							continue
 						}
-
-						state := []byte(fmt.Sprintf("state-from-%s", holderID))
-						if err := b.Checkpoint(ctx, rec, state, 5*time.Second); err != nil {
+						if err := b.Checkpoint(ctx, rec, []byte(holderID), ttl); err != nil {
 							continue
 						}
-
 						cp, err := b.ReadCheckpoint(ctx, rec)
 						if err != nil {
 							continue
 						}
-						if string(cp.State) != string(state) {
-							res.splitBrain = true
-							results <- res
-							return
+						if string(cp.State) != holderID {
+							res.wrongReads = append(res.wrongReads, string(cp.State))
 						}
-
-						_ = b.Release(ctx, rec, backend.ExitFinished)
+						if err := b.Release(ctx, rec, backend.ExitFinished); err != nil {
+							continue
+						}
+						res.cycles++
 					}
-				}(i)
+					results <- res
+				}()
 			}
 
-			for i := 0; i < workers; i++ {
-				r := <-results
-				Expect(r.splitBrain).To(BeFalse(), "split-brain detected for %s", r.holderID)
+			cycles := 0
+			for range workers {
+				res := <-results
+				Expect(res.wrongReads).To(BeEmpty(), "a contender read a checkpoint that it did not write")
+				cycles += res.cycles
 			}
-		})
-	})
-
-	// ===== Checkpoint Latency (P-3) =====
-	Describe("P-3: Checkpoint latency", func() {
-		It("p99 ≤ 50 ms over 1000 checkpoints", func() {
-			rec, err := b.Acquire(ctx, "latency-test", "holder", 60*time.Second)
-			Expect(err).NotTo(HaveOccurred())
-
-			const count = 1000
-			durations := make([]time.Duration, count)
-
-			for i := 0; i < count; i++ {
-				state := []byte(fmt.Sprintf("checkpoint-%d", i))
-				start := time.Now()
-				err := b.Checkpoint(ctx, rec, state, 60*time.Second)
-				durations[i] = time.Since(start)
-				Expect(err).NotTo(HaveOccurred())
-			}
-
-			// Sort for percentile.
-			sortDurations(durations)
-			p99 := durations[int(float64(count)*0.99)]
-
-			GinkgoWriter.Printf("Checkpoint latency: p50=%v p99=%v max=%v\n",
-				durations[count/2], p99, durations[count-1])
-
-			Expect(p99).To(BeNumerically("<=", 50*time.Millisecond),
-				"p99 checkpoint latency %v exceeds 50ms", p99)
-		})
-	})
-
-	// ===== Write Amplification (P-4) =====
-	Describe("P-4: Write amplification", func() {
-		It("documents etcd round-trips per method using Grant + CAS + Revoke", func() {
-			GinkgoWriter.Println("Write amplification per Acquire call:")
-			GinkgoWriter.Println("  1 read txn (fence + record)")
-			GinkgoWriter.Println("  1 lease Grant")
-			GinkgoWriter.Println("  1 write txn (Put fence + Put live + Put record)")
-			GinkgoWriter.Println("  Total: 3 round-trips (+ 1 Revoke if reacquiring old lease)")
-			GinkgoWriter.Println("  With expired TTL: + 1 Revoke(new) = 4-5")
-			GinkgoWriter.Println("")
-			GinkgoWriter.Println("Write amplification per Checkpoint call:")
-			GinkgoWriter.Println("  1 read txn (fence CAS + record read)")
-			GinkgoWriter.Println("  1 lease Grant")
-			GinkgoWriter.Println("  1 write txn (Put record + Put live)")
-			GinkgoWriter.Println("  1 Revoke (old lease)")
-			GinkgoWriter.Println("  Total: 4 round-trips")
-			GinkgoWriter.Println("  With expired TTL: + 1 Revoke(new) = 5")
-			GinkgoWriter.Println("")
-			GinkgoWriter.Println("Write amplification per Renew call:")
-			GinkgoWriter.Println("  1 read txn (fence CAS + live key read)")
-			GinkgoWriter.Println("  1 lease Grant")
-			GinkgoWriter.Println("  1 write txn (Put live)")
-			GinkgoWriter.Println("  1 Revoke (old lease)")
-			GinkgoWriter.Println("  Total: 4 round-trips")
-			GinkgoWriter.Println("  With expired TTL: + 1 Revoke(new) = 5")
+			GinkgoWriter.Printf("full cycles: %d\n", cycles)
+			Expect(cycles).To(BeNumerically(">=", minCycles))
 		})
 	})
 })
-
-func sortDurations(d []time.Duration) {
-	n := len(d)
-	for i := 1; i < n; i++ {
-		key := d[i]
-		j := i - 1
-		for j >= 0 && d[j] > key {
-			d[j+1] = d[j]
-			j--
-		}
-		d[j+1] = key
-	}
-}

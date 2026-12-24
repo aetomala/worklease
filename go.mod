@@ -2,7 +2,7 @@ module github.com/aetomala/worklease
 
 go 1.26.0
 
-toolchain go1.26.10
+toolchain go1.26.12
 
 require github.com/lib/pq v1.10.9
 
