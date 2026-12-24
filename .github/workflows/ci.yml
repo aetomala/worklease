@@ -97,6 +97,54 @@ jobs:
       - name: Test (race)
         run: go test -race ./...
 
+  etcd:
+    name: etcd (${{ matrix.minor }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - minor: "3.5"
+            image: v3.5.37
+          - minor: "3.6"
+            image: v3.6.18
+          - minor: "3.7"
+            image: v3.7.5
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      etcd:
+        image: quay.io/coreos/etcd:${{ matrix.image }}
+        env:
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+        ports:
+          - 2379:2379
+    env:
+      WORKLEASE_TEST_ETCD_ENDPOINTS: http://localhost:2379
+      WORKLEASE_REQUIRE_ETCD: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+
+      # The etcd image has no shell, so a Docker health command cannot run in it.
+      - name: Wait for etcd
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:2379/health && exit 0
+            sleep 1
+          done
+          echo "etcd did not become healthy" >&2
+          exit 1
+
+      - name: Test (race)
+        run: go test -race ./backend/etcd/...
+
   build-examples:
     name: Build examples
     runs-on: ubuntu-latest
