@@ -253,9 +253,10 @@ func (b *etcdBackend) revokeDeleted(ctx context.Context, resp *clientv3.TxnRespo
 // Acquire takes the lease on workID for holderID. Returns ErrLeaseHeld, without
 // writing, if the lease is held. If another call changes the work ID between
 // the read and the write, Acquire reads and decides again, until its write
-// commits, the lease is held, or ctx ends. It never writes the checkpoint, so a
-// successor reads the last one that was stored. ExpiresAt is based on the TTL
-// that the server granted, which can be longer than ttl.
+// commits, the lease is held, or a request fails. It never writes the
+// checkpoint, so a successor reads the last one that was stored. ExpiresAt is
+// based on the TTL that the server granted, which can be longer than ttl; for a
+// non-positive ttl the lease ends at once and ExpiresAt is not in the future.
 func (b *etcdBackend) Acquire(ctx context.Context, workID, holderID string, ttl time.Duration) (backend.LeaseRecord, error) {
 	const op = "Acquire"
 
@@ -458,7 +459,9 @@ func (b *etcdBackend) Release(ctx context.Context, record backend.LeaseRecord, m
 	}
 
 	// ===== STEP 3: Check the Conditions With a Read =====
-	// The read comes first for the same reason as in extend.
+	// The write checks them again. This read comes first because etcd holds a
+	// read until a leader is elected, while a write sent without a leader can
+	// wait for the whole request timeout.
 	k := b.keys(record.WorkID)
 	conditions := append(ownedBy(k.fence, record), exists(k.live))
 	read, err := b.client.Txn(ctx).
@@ -506,8 +509,8 @@ func (b *etcdBackend) Release(ctx context.Context, record backend.LeaseRecord, m
 
 // ReadCheckpoint returns the stored checkpoint and how the previous holder
 // exited. Returns ErrFenced if the record's token does not match the stored
-// lease. State is nil if the last checkpoint was nil or empty, or if there is
-// none. The returned bytes are the caller's own copy.
+// lease or nothing is stored. State is nil if the last checkpoint was nil or
+// empty, or if there is none. The returned bytes are the caller's own copy.
 func (b *etcdBackend) ReadCheckpoint(ctx context.Context, record backend.LeaseRecord) (backend.Checkpoint, error) {
 	const op = "ReadCheckpoint"
 
@@ -519,7 +522,7 @@ func (b *etcdBackend) ReadCheckpoint(ctx context.Context, record backend.LeaseRe
 	// ===== STEP 2: Read if the Token Matches =====
 	k := b.keys(record.WorkID)
 	read, err := b.client.Txn(ctx).
-		If(atRevision(k.fence, int64(record.FencingToken))).
+		If(exists(k.fence), atRevision(k.fence, int64(record.FencingToken))).
 		Then(clientv3.OpGet(k.state), clientv3.OpGet(k.prev)).
 		Commit()
 	if err != nil {

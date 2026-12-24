@@ -25,8 +25,9 @@ const (
 	methodRevoke = "/etcdserverpb.Lease/LeaseRevoke"
 )
 
-// The faults type is a gRPC interceptor state for one client. Each field is
-// used once and then cleared, so a fault affects one request.
+// The faults type is a gRPC interceptor state for one client. The first four
+// fields are faults: each is used once and then cleared, so it affects one
+// request. The others record what the client sent.
 type faults struct {
 	mu           sync.Mutex
 	beforeWrite  func()             // Runs before the next transaction that puts or deletes a key is sent

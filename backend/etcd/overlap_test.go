@@ -346,10 +346,32 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			}
 		})
 
+		It("revokes its own grant when Acquire loses the lease to another holder", func() {
+			f.beforeWrite = func() { acquire(workID, "c", ttl) }
+			expectHeld(workID)
+			Expect(f.granted).To(HaveLen(2)) // The other holder's grant came second
+			Expect(timeToLive(f.granted[0])).To(Equal(revoked))
+			Expect(timeToLive(f.granted[1])).To(BeNumerically(">", 0))
+		})
+
+		It("frees the lease when the context ends before Acquire gets its reply", func() {
+			callCtx, cancel := context.WithCancel(ctx)
+			f.onReply = cancel
+			f.replyError = errLostReply
+			_, err := b.Acquire(callCtx, workID, "a", ttl)
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "error: %v", err)
+			acquire(workID, "b", ttl)
+		})
+
 		It("ends the lease at once when Renew gets a non-positive TTL", func() {
 			rec := acquire(workID, "a", ttl)
 			succeed(b.Renew(ctx, rec, -time.Second))
 			acquire(workID, "b", ttl)
+		})
+
+		It("reports an expiry in the past when Acquire gets a negative TTL", func() {
+			start := time.Now()
+			Expect(acquire(workID, "a", lapsed).ExpiresAt).To(BeTemporally("<", start))
 		})
 
 		It("limits a revoke to one second", func() {
@@ -443,6 +465,17 @@ var _ = Describe("Backend (etcd) with faults", func() {
 
 		It("deletes every due work ID when there is more than one page", func() {
 			putOld(pageSize+1, true)
+			Expect(sweep(backend.SweepOptions{Retention: time.Minute})).To(Equal(int64(pageSize + 1)))
+			Expect(countKeys("")).To(BeZero())
+		})
+
+		// The second ID sorts right after the last one of the first page, before
+		// any ID that continues with a letter or a digit.
+		It("continues with the very next work ID after a full page", func() {
+			putOld(pageSize, true)
+			next := fmt.Sprintf("old-%04d!", pageSize-1)
+			put("exit/"+next, "retired")
+			put("updated/"+next, time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano))
 			Expect(sweep(backend.SweepOptions{Retention: time.Minute})).To(Equal(int64(pageSize + 1)))
 			Expect(countKeys("")).To(BeZero())
 		})
@@ -585,8 +618,42 @@ var _ = Describe("Backend (etcd) with faults", func() {
 		})
 	})
 
+	// ===== Fencing =====
+	Describe("fencing", func() {
+		It("ReadCheckpoint returns ErrFenced when nothing is stored, even for token 0", func() {
+			_, err := b.ReadCheckpoint(ctx, backend.LeaseRecord{WorkID: workID})
+			Expect(err).To(MatchError(backend.ErrFenced))
+		})
+
+		It("ReadCheckpoint compares the token and not the holder ID", func() {
+			rec := acquire(workID, "a", ttl)
+			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
+			rec.HolderID = "someone else"
+			Expect(readCheckpoint(rec).State).To(Equal([]byte("s")))
+		})
+	})
+
 	// ===== Context =====
 	Describe("context", func() {
+		It("names the method in an error", func() {
+			rec := acquire(workID, "a", ttl)
+			ended, cancel := context.WithCancel(ctx)
+			cancel()
+			for method, call := range map[string]func() error{
+				"Acquire":        func() error { _, err := b.Acquire(ended, workID, "b", ttl); return err },
+				"Checkpoint":     func() error { return b.Checkpoint(ended, rec, []byte("s"), ttl) },
+				"Renew":          func() error { return b.Renew(ended, rec, ttl) },
+				"Release":        func() error { return b.Release(ended, rec, backend.ExitFinished) },
+				"ReadCheckpoint": func() error { _, err := b.ReadCheckpoint(ended, rec); return err },
+				"Forget":         func() error { return b.Forget(ended, rec) },
+				"Sweep":          func() error { _, err := b.Sweep(ended, backend.SweepOptions{Retention: ttl}); return err },
+			} {
+				err := call()
+				Expect(err).To(MatchError(HavePrefix("etcd: " + method + ": ")))
+				Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "error: %v", err)
+			}
+		})
+
 		It("returns an error that matches the context error when the context ends during a request", func() {
 			rec := acquire(workID, "a", ttl)
 
