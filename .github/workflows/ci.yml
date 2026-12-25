@@ -151,7 +151,7 @@ jobs:
           echo "WORKLEASE_TEST_ETCD_BIN=$RUNNER_TEMP/etcd" >> "$GITHUB_ENV"
 
       - name: Test (race)
-        run: go test -race -v ./backend/etcd/... ./integration/... -ginkgo.v
+        run: go test -race ./backend/etcd/... ./integration/...
 
   build-examples:
     name: Build examples
