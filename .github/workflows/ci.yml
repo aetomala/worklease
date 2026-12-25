@@ -142,8 +142,16 @@ jobs:
           echo "etcd did not become healthy" >&2
           exit 1
 
+      # The leader-loss spec starts its own three-node cluster from this binary.
+      - name: Extract the etcd binary
+        run: |
+          id=$(docker create quay.io/coreos/etcd:${{ matrix.image }})
+          docker cp "$id:/usr/local/bin/etcd" "$RUNNER_TEMP/etcd"
+          docker rm "$id"
+          echo "WORKLEASE_TEST_ETCD_BIN=$RUNNER_TEMP/etcd" >> "$GITHUB_ENV"
+
       - name: Test (race)
-        run: go test -race ./backend/etcd/...
+        run: go test -race ./backend/etcd/... ./integration/...
 
   build-examples:
     name: Build examples
