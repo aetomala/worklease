@@ -128,8 +128,8 @@ type Backend interface {
 	Renew(ctx context.Context, record LeaseRecord, ttl time.Duration) error
 
 	// Release records mode as the holder's declared exit and expires the lease
-	// immediately by setting expires_at to a value strictly less than NOW(), so
-	// a successor can acquire without waiting for the TTL. Mode must be
+	// immediately, so a successor can acquire without waiting for the TTL. A
+	// backend that stores an expiry time sets it strictly before now. Mode must be
 	// ExitFinished, ExitAbandoned, or ExitRetired; any other value returns
 	// ErrInvalidExitMode before any other check and without side effects.
 	// Returns ErrFenced if WorkID, HolderID, or FencingToken does not match the

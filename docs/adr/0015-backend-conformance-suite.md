@@ -107,3 +107,7 @@ Parity at the `Backend` level did not cover the composition packages: every `int
 ## Amendment (2026-10-21) — v0.8: conformance imports backend only
 
 The sentinels the suite asserts are defined in package backend, so the non-test code of backend/conformance, backend/memory, and backend/postgres no longer imports the root package (ADR-0019, #95).
+
+## Amendment (2026-12-24) — concurrency specs live outside `RunSuite`
+
+`RunSuite` calls one method at a time. The contract also requires methods to be safe when they overlap, and a backend can pass every sequential spec and still lose a lease or a checkpoint. Specs for overlapping calls are added in v1.1.0 in a package under `internal/`, and the memory, PostgreSQL and etcd suites all run them. They are not part of `RunSuite`, because ADR-0020 allows the public suite to tighten only in a major release (ADR-0021).

@@ -20,7 +20,7 @@ Distributed locks answer: *who owns this resource right now?* `worklease` answer
 go get github.com/aetomala/worklease
 ```
 
-Requires Go 1.26 or later; CI tests Go 1.26 and 1.27. The PostgreSQL backend is tested on PostgreSQL 16 with `github.com/lib/pq` and pgx v5 (see [Backends](#backends)).
+Requires Go 1.26 or later; CI tests Go 1.26 and 1.27. The PostgreSQL backend is tested on PostgreSQL 16 with `github.com/lib/pq` and pgx v5, and the etcd backend on etcd 3.5, 3.6 and 3.7 (see [Backends](#backends)).
 
 ## Quick start
 
@@ -135,7 +135,7 @@ These are intentional scope boundaries, not gaps.
 
 **Holder ID** — `Config.HolderID` names this process. It must not be empty: `worklease.New` returns an error that matches `ErrConfigInvalid`. Use a value that is unique per process, such as a pod name. A lease is not re-entrant: acquiring a lease that your own `HolderID` still holds returns `ErrLeaseHeld`, so a restarted process with a stable ID waits for the old lease to expire (up to the TTL) unless the previous run released it.
 
-**Fencing token** — A monotonically incrementing integer issued on every acquisition. A worker's writes to the lease store are rejected if a higher token has been issued — preventing zombie workers from corrupting the checkpoint after their lease expires. Tokens are monotonic but not contiguous, so never assume consecutive values: gaps are expected and have no operational significance. On PostgreSQL every `Acquire` attempt that the database executes draws from the sequence, including attempts that return `ErrLeaseHeld`; an empty `workID`, or a context that is already done when an attempt starts, returns before anything is sent to the database. The in-memory backend advances one counter per instance, only on a successful `Acquire`, so the tokens of one work ID still skip whenever another work ID acquires in between.
+**Fencing token** — A monotonically incrementing integer issued on every acquisition. A worker's writes to the lease store are rejected if a higher token has been issued — preventing zombie workers from corrupting the checkpoint after their lease expires. Tokens are monotonic but not contiguous, so never assume consecutive values: gaps are expected and have no operational significance. On PostgreSQL every `Acquire` attempt that the database executes draws from the sequence, including attempts that return `ErrLeaseHeld`; an empty `workID`, or a context that is already done when an attempt starts, returns before anything is sent to the database. The in-memory backend advances one counter per instance, only on a successful `Acquire`, so the tokens of one work ID still skip whenever another work ID acquires in between. On etcd the token is the cluster revision of the acquisition, so every write to the cluster leaves a gap.
 
 **Checkpoint** — Progress state written atomically with lease renewal. If the worker is making progress, it proves liveness and saves state in one operation. The last checkpoint survives to the next owner. `Checkpoint` and `Renew` are distinct: `Checkpoint` writes state and extends the TTL atomically; `Renew` extends the TTL without updating state.
 
@@ -541,6 +541,42 @@ The backend requires the READ COMMITTED isolation level, the PostgreSQL default.
 
 The backend is tested on PostgreSQL 16 with `github.com/lib/pq` and with pgx v5 (`github.com/jackc/pgx/v5/stdlib`): CI runs the backend and integration suites on both drivers. When a statement is cancelled mid-flight, the returned error matches the context error with `errors.Is` on both; lib/pq's error also carries SQLSTATE 57014, while pgx returns its own error without one.
 
+### etcd
+
+```go
+import (
+    clientv3 "go.etcd.io/etcd/client/v3"
+
+    "github.com/aetomala/worklease/backend/etcd"
+)
+
+client, _ := clientv3.New(clientv3.Config{
+    Endpoints:   []string{"localhost:2379"},
+    DialTimeout: 5 * time.Second,
+})
+defer client.Close() // the backend never closes the client
+backend, _ := etcd.New(client, etcd.WithPrefix("worklease/billing/"))
+
+lease, _ := worklease.New(backend, worklease.Config{
+    TTL:      60 * time.Second,
+    HolderID: os.Getenv("WORKER_ID"),
+})
+```
+
+There is no schema to apply. The backend stores each work ID under a key prefix, `worklease/` by default. Processes that use the same prefix on the same cluster share leases, so give each application and environment its own. The prefix must end in `/`. One prefix may extend another, as `worklease/billing/` extends `worklease/`, unless the next part is a key name of the backend (`fence/`, `live/`, `exit/`, `prev/`, `state/` or `updated/`): then the two backends can misread each other's keys.
+
+Before you run it in production:
+
+- **Choose a TTL that survives a leader change.** A request in flight when the etcd leader fails can take etcd's request timeout to fail, 7 seconds with default settings. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. Keep the TTL minus the renewal interval well above that. With the default interval, half the TTL, the 60-second TTL above leaves 30 seconds; a 30-second TTL leaves only 15.
+- **Expect a minimum TTL.** The backend rounds a TTL up to whole seconds, and etcd raises a short one to a minimum set by its election timeout, 2 seconds by default. After a crash, a successor may wait that long even if you asked for less.
+- **Keep checkpoints small.** With default settings etcd rejects a request over about 1.5 MiB, so a larger state fails with etcd's own error. Store large state elsewhere and checkpoint a reference to it.
+- **Give calls a deadline.** While the cluster has no leader, a call without one can keep trying for minutes.
+- **Turn on automatic compaction** in etcd. Every checkpoint and renewal adds history, and a cluster that never compacts eventually refuses writes.
+- **Add client interceptors with `grpc.WithChainUnaryInterceptor`.** `grpc.WithUnaryInterceptor` in the client's `DialOptions` replaces the interceptor the etcd client uses to retry requests and to refresh authentication tokens.
+- **Restore snapshots with `--bump-revision` and `--mark-compacted`.** A plain restore moves etcd's revision back, and fencing tokens that were already issued can be issued again.
+
+The backend supports the etcd minor releases that the etcd project supports; CI runs the backend and integration suites on 3.5, 3.6 and 3.7. [ADR-0021](docs/adr/0021-etcd-backend.md) describes the design.
+
 ### In-memory (testing)
 
 ```go
@@ -605,7 +641,7 @@ From v1.0.0 worklease follows semantic versioning, and [ADR-0020](docs/adr/0020-
 
 ## Roadmap
 
-A Redis backend and an etcd backend are possible additions (unscheduled).
+A Redis backend is a possible addition (unscheduled).
 
 ---
 
