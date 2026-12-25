@@ -48,7 +48,7 @@ func New(client *clientv3.Client, opts ...Option) (backend.Backend, error)
 | `<prefix>state/<workID>` | The checkpoint bytes, as given. Absent when the state is nil or empty | `Checkpoint` |
 | `<prefix>updated/<workID>` | The time of the last write, in RFC 3339 format | `Acquire`, `Checkpoint`, `Renew`, `Release` |
 
-`Forget` deletes all six. `Sweep` deletes the other five of a work ID that is due and has no live key. Only the live key is attached to an etcd lease, so the rest outlive the holder and a successor can read what it left.
+`Forget` deletes all six. `Sweep` deletes the other five, and only for a work ID that is not held, is past the retention, and was either retired or, with `IncludeExpired`, left with no declared exit. Only the live key is attached to an etcd lease, so the rest outlive the holder and a successor can read what it left.
 
 Separate keys turn each question the contract asks into one that etcd can answer inside a transaction: "has this holder declared an exit?" is "does the exit key exist?". A single JSON record would have to be read, decided on in the client, and written back, which opens a gap for every other operation. Separate keys also let `Renew` record its time without rewriting the checkpoint, and let `Sweep` find old work IDs without reading any checkpoint.
 
