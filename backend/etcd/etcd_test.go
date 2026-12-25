@@ -2,6 +2,7 @@ package etcd_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/aetomala/worklease/backend"
 	"github.com/aetomala/worklease/backend/conformance"
 	wletcd "github.com/aetomala/worklease/backend/etcd"
+	"github.com/aetomala/worklease/internal/overlap"
 )
 
 var specCounter uint64
@@ -36,6 +38,8 @@ func newIsolatedBackend() backend.Backend {
 }
 
 var _ = Describe("conformance", conformance.RunSuite(newIsolatedBackend))
+
+var _ = Describe("overlapping calls", overlap.RunSuite(newIsolatedBackend))
 
 var _ = Describe("Backend (etcd)", func() {
 	var (
@@ -66,6 +70,7 @@ var _ = Describe("Backend (etcd)", func() {
 			type result struct {
 				cycles     int      // Cycles that ended with a successful Release
 				wrongReads []string // Checkpoints read back that this contender did not write
+				unexpected []error  // Errors that contention does not explain
 			}
 
 			results := make(chan result, workers)
@@ -76,24 +81,31 @@ var _ = Describe("Backend (etcd)", func() {
 					holderID := fmt.Sprintf("holder-%d", i)
 					var res result
 
-					// An error ends the cycle. The minimum below fails the spec
-					// when too few cycles complete.
+					// The failed function reports whether err ends the cycle.
+					failed := func(err error) bool {
+						if err != nil && !errors.Is(err, backend.ErrLeaseHeld) &&
+							!errors.Is(err, backend.ErrLeaseExpired) && !errors.Is(err, backend.ErrFenced) {
+							res.unexpected = append(res.unexpected, err)
+						}
+						return err != nil
+					}
+
 					for time.Now().Before(deadline) {
 						rec, err := b.Acquire(ctx, "contested", holderID, ttl)
-						if err != nil {
+						if failed(err) {
 							continue
 						}
-						if err := b.Checkpoint(ctx, rec, []byte(holderID), ttl); err != nil {
+						if failed(b.Checkpoint(ctx, rec, []byte(holderID), ttl)) {
 							continue
 						}
 						cp, err := b.ReadCheckpoint(ctx, rec)
-						if err != nil {
+						if failed(err) {
 							continue
 						}
 						if string(cp.State) != holderID {
 							res.wrongReads = append(res.wrongReads, string(cp.State))
 						}
-						if err := b.Release(ctx, rec, backend.ExitFinished); err != nil {
+						if failed(b.Release(ctx, rec, backend.ExitFinished)) {
 							continue
 						}
 						res.cycles++
@@ -105,6 +117,7 @@ var _ = Describe("Backend (etcd)", func() {
 			cycles := 0
 			for range workers {
 				res := <-results
+				Expect(res.unexpected).To(BeEmpty())
 				Expect(res.wrongReads).To(BeEmpty(), "a contender read a checkpoint that it did not write")
 				cycles += res.cycles
 			}

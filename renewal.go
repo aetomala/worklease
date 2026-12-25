@@ -29,7 +29,7 @@ import (
 //     auto-cancels as a child of ctx and the goroutine sets no cause.
 //
 // The lease window starts as the local start time of the acquiring backend
-// call plus TTL; token.ExpiresAt(), stamped by the backend's clock, does not
+// call plus TTL; token.ExpiresAt(), as the backend reported it, does not
 // affect it. After every successful renewal it advances to the local start
 // time of that Renew call plus TTL. Because a backend computes the stored
 // expiry from a reading of its own clock taken during the call, which is never

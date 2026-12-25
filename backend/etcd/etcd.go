@@ -6,726 +6,703 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
+	"strings"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/aetomala/worklease/backend"
 )
 
-var errConflict = errors.New("concurrent modification — retry")
-
 const (
-	minLeaseTTL = 2 // etcd minimum effective TTL in seconds (probe B-1)
+	defaultPrefix  = "worklease/"
+	cleanupTimeout = time.Second
+	sweepPageSize  = 500
 
-	exitTextNone      = "none"
-	exitTextFinished  = "finished"
-	exitTextAbandoned = "abandoned"
-	exitTextRetired   = "retired"
-	exitTextExpired   = "expired"
+	kindFence   = "fence"
+	kindLive    = "live"
+	kindExit    = "exit"
+	kindPrev    = "prev"
+	kindState   = "state"
+	kindUpdated = "updated"
+
+	msgClientRequired = "etcd: client is required"
+	msgPrefixSlash    = "etcd: prefix must end in /"
 )
 
-// recordJSON is the JSON value stored in record/<workID>.
-type recordJSON struct {
-	State        []byte    `json:"state"`
-	ExitMode     string    `json:"exitMode"`
-	PrevExit     string    `json:"prevExit"`
-	PrevHolderID string    `json:"prevHolderID"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+// The previousExit type is the JSON value of a prev key. It is a stored
+// format: fields may be added, never renamed or removed.
+type previousExit struct {
+	Exit     string `json:"exit"`
+	HolderID string `json:"holderID"`
 }
 
-// Option configures the etcd backend.
+// Option configures the backend that New returns.
 type Option func(*config)
 
+// The config type holds the resolved options of one New call.
 type config struct {
 	prefix string
 }
 
-// WithPrefix sets the key namespace prefix. Default: "worklease/".
+// WithPrefix sets the prefix of every key the backend writes. The default is
+// "worklease/". The prefix must end in "/", or New returns an error. Backends
+// that use the same prefix on the same cluster share leases.
 func WithPrefix(prefix string) Option {
 	return func(cfg *config) {
 		cfg.prefix = prefix
 	}
 }
 
-// etcdBackend implements backend.Backend over an etcd v3 cluster.
+// The etcdBackend type implements backend.Backend on etcd. It holds no lease
+// state of its own, so all methods are safe for concurrent use.
 type etcdBackend struct {
-	client *clientv3.Client
-	prefix string
-
-	mu       sync.Mutex
-	leaseIDs map[string]clientv3.LeaseID
+	client *clientv3.Client // Owned by the caller; never closed here
+	prefix string           // Prefix of every key; ends in "/"
 }
 
-// New returns a Backend backed by etcd. The caller owns the client lifecycle.
+// New returns a backend that stores leases in etcd through client. It sends
+// nothing to the cluster. The caller owns client: New does not close it, and
+// neither does the backend. New returns an error if client is nil or the prefix
+// does not end in "/".
 func New(client *clientv3.Client, opts ...Option) (backend.Backend, error) {
+	// ===== STEP 1: Validate Required Fields =====
 	if client == nil {
-		return nil, errors.New("etcd: client is required")
+		return nil, errors.New(msgClientRequired)
 	}
-	cfg := config{prefix: "worklease/"}
-	for _, o := range opts {
-		o(&cfg)
+
+	// ===== STEP 2: Apply Options Over Defaults =====
+	cfg := config{prefix: defaultPrefix}
+	for _, opt := range opts {
+		opt(&cfg)
 	}
-	return &etcdBackend{
-		client:   client,
-		prefix:   cfg.prefix,
-		leaseIDs: make(map[string]clientv3.LeaseID),
-	}, nil
+
+	// ===== STEP 3: Validate Options =====
+	if !strings.HasSuffix(cfg.prefix, "/") {
+		return nil, errors.New(msgPrefixSlash)
+	}
+
+	// ===== STEP 4: Initialize and Return =====
+	return &etcdBackend{client: client, prefix: cfg.prefix}, nil
 }
 
-// ===== Key Helpers =====
+// ===== Keys =====
 
-func (eb *etcdBackend) fenceKey(workID string) string  { return eb.prefix + "fence/" + workID }
-func (eb *etcdBackend) recordKey(workID string) string { return eb.prefix + "record/" + workID }
-func (eb *etcdBackend) liveKey(workID string) string   { return eb.prefix + "live/" + workID }
-
-// ===== TTL Helpers =====
-
-func clampTTL(ttl time.Duration) int64 {
-	secs := int64(math.Ceil(ttl.Seconds()))
-	if secs < minLeaseTTL {
-		return minLeaseTTL
-	}
-	return secs
+// The workKeys type names the six keys of one work ID.
+type workKeys struct {
+	fence   string // Holder ID; its mod revision is the fencing token
+	live    string // Holder ID, attached to an etcd lease; exists while the lease is held
+	exit    string // Declared exit; exists only after the current holder declared one
+	prev    string // Previous holder's exit and ID, as JSON
+	state   string // Checkpoint bytes; absent when the state is nil or empty
+	updated string // Time of the last write
 }
 
-// ===== ExitMode Helpers =====
+// The key method returns the key of one kind for workID.
+func (b *etcdBackend) key(kind, workID string) string {
+	return b.prefix + kind + "/" + workID
+}
 
-// Known spike limitation: exitModeToString delegates to ExitMode.String() from
-// the backend package, while exitModeFromString matches against this package's
-// own constants. The two sets are decoupled — a change to backend's unexported
-// exit mode strings would silently break the round-trip. Production fix: export
-// a ParseExitMode function or the string constants from the backend package.
-func exitModeToString(m backend.ExitMode) string { return m.String() }
+// The keys method returns all keys of workID.
+func (b *etcdBackend) keys(workID string) workKeys {
+	return workKeys{
+		fence:   b.key(kindFence, workID),
+		live:    b.key(kindLive, workID),
+		exit:    b.key(kindExit, workID),
+		prev:    b.key(kindPrev, workID),
+		state:   b.key(kindState, workID),
+		updated: b.key(kindUpdated, workID),
+	}
+}
 
-func exitModeFromString(s string) backend.ExitMode {
-	switch s {
-	case exitTextNone, "":
+// ===== Transaction Conditions =====
+
+// The exists function returns the condition that key exists.
+func exists(key string) clientv3.Cmp {
+	return clientv3.Compare(clientv3.CreateRevision(key), "!=", 0)
+}
+
+// The absent function returns the condition that key does not exist.
+func absent(key string) clientv3.Cmp {
+	return clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
+}
+
+// The atRevision function returns the condition that key was last written at
+// revision. A revision of 0 means that the key does not exist.
+func atRevision(key string, revision int64) clientv3.Cmp {
+	return clientv3.Compare(clientv3.ModRevision(key), "=", revision)
+}
+
+// The ownedBy function returns the conditions that the fence key still carries
+// the token and holder ID of record.
+func ownedBy(fenceKey string, record backend.LeaseRecord) []clientv3.Cmp {
+	return []clientv3.Cmp{
+		atRevision(fenceKey, int64(record.FencingToken)),
+		clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
+	}
+}
+
+// ===== Replies =====
+
+// The keyValue function returns the key that the get at index i of resp found,
+// or nil if the key does not exist.
+func keyValue(resp *clientv3.TxnResponse, i int) *mvccpb.KeyValue {
+	kvs := resp.Responses[i].GetResponseRange().Kvs
+	if len(kvs) == 0 {
+		return nil
+	}
+	return kvs[0]
+}
+
+// The revisionOf function returns the mod revision of kv, or 0 if kv is nil.
+func revisionOf(kv *mvccpb.KeyValue) int64 {
+	if kv == nil {
+		return 0
+	}
+	return kv.ModRevision
+}
+
+// The lostReason function explains why a condition on record failed. The first
+// response in resp must be a get of the fence key. It returns ErrFenced if that
+// key is gone or belongs to another acquisition, and ErrLeaseExpired otherwise.
+func lostReason(resp *clientv3.TxnResponse, record backend.LeaseRecord) error {
+	fence := keyValue(resp, 0)
+	if fence == nil || fence.ModRevision != int64(record.FencingToken) || string(fence.Value) != record.HolderID {
+		return backend.ErrFenced
+	}
+	return backend.ErrLeaseExpired
+}
+
+// ===== Values =====
+
+// The leaseSeconds function converts ttl to the whole seconds that etcd leases
+// use, rounded up and at least 1, so a lease never ends before ttl.
+func leaseSeconds(ttl time.Duration) int64 {
+	return max(1, int64(math.Ceil(ttl.Seconds())))
+}
+
+// The timestamp function returns the current time as the value of an updated key.
+func timestamp() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+// The parseExit function maps stored exit text to an ExitMode. Unknown text maps
+// to ExitExpired, the cautious answer.
+func parseExit(text string) backend.ExitMode {
+	switch text {
+	case backend.ExitNone.String():
 		return backend.ExitNone
-	case exitTextFinished:
+	case backend.ExitFinished.String():
 		return backend.ExitFinished
-	case exitTextAbandoned:
+	case backend.ExitAbandoned.String():
 		return backend.ExitAbandoned
-	case exitTextRetired:
+	case backend.ExitRetired.String():
 		return backend.ExitRetired
-	case exitTextExpired:
-		return backend.ExitExpired
 	default:
 		return backend.ExitExpired
 	}
 }
 
-// ===== Lease ID Tracking =====
+// ===== Errors =====
 
-func (eb *etcdBackend) setLeaseID(workID string, id clientv3.LeaseID) {
-	eb.mu.Lock()
-	eb.leaseIDs[workID] = id
-	eb.mu.Unlock()
-}
-
-func (eb *etcdBackend) getLeaseID(workID string) (clientv3.LeaseID, bool) {
-	eb.mu.Lock()
-	id, ok := eb.leaseIDs[workID]
-	eb.mu.Unlock()
-	return id, ok
-}
-
-func (eb *etcdBackend) deleteLeaseID(workID string) {
-	eb.mu.Lock()
-	delete(eb.leaseIDs, workID)
-	eb.mu.Unlock()
-}
-
-// ===== Error Helpers =====
-
-func wrapCtx(op string, err error, ctx context.Context) error {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("etcd: %s: %w", op, ctxErr)
+// The wrapErr function adds the operation name to err. Once ctx is done, the
+// result also wraps ctx.Err(), so callers can match the context error with
+// errors.Is even when the client returned another error.
+func wrapErr(ctx context.Context, op string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("etcd: %s: %w: %w", op, ctxErr, err)
 	}
 	return fmt.Errorf("etcd: %s: %w", op, err)
 }
 
+// ===== Lease Cleanup =====
+
+// The revoke method ends an etcd lease that is no longer needed. It runs even
+// when ctx has ended, for at most cleanupTimeout. A failure is ignored: the
+// lease then ends by itself after its TTL.
+func (b *etcdBackend) revoke(ctx context.Context, id clientv3.LeaseID) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	_, _ = b.client.Revoke(cleanupCtx, id)
+}
+
+// The revokeDisplaced method revokes the etcd lease that live, the previous
+// value of a live key, was attached to. It does nothing if live is nil or
+// attached to own: the client can send a committed write again, and the second
+// copy then displaces the first one's value.
+func (b *etcdBackend) revokeDisplaced(ctx context.Context, live *mvccpb.KeyValue, own clientv3.LeaseID) {
+	if live == nil {
+		return
+	}
+	if id := clientv3.LeaseID(live.Lease); id != clientv3.NoLease && id != own {
+		b.revoke(ctx, id)
+	}
+}
+
+// The revokeDeleted method revokes the etcd lease of a live key that a
+// transaction deleted. The first response in resp must be that delete.
+func (b *etcdBackend) revokeDeleted(ctx context.Context, resp *clientv3.TxnResponse) {
+	for _, live := range resp.Responses[0].GetResponseDeleteRange().PrevKvs {
+		b.revokeDisplaced(ctx, live, clientv3.NoLease)
+	}
+}
+
 // ===== Backend Methods =====
 
-func (eb *etcdBackend) Acquire(ctx context.Context, workID, holderID string, ttl time.Duration) (backend.LeaseRecord, error) {
-	// ===== Check Context =====
+// Acquire takes the lease on workID for holderID. Returns ErrLeaseHeld, without
+// writing, if the lease is held. If another call changes the work ID between
+// the read and the write, Acquire reads and decides again, until its write
+// commits, the lease is held, or a request fails. It never writes the
+// checkpoint, so a successor reads the last one that was stored. ExpiresAt is
+// based on the TTL that the server granted, which can be longer than ttl; for a
+// non-positive ttl the lease ends at once and ExpiresAt is not in the future.
+func (b *etcdBackend) Acquire(ctx context.Context, workID, holderID string, ttl time.Duration) (backend.LeaseRecord, error) {
+	const op = "Acquire"
+
+	// ===== STEP 1: Check Context =====
 	if err := ctx.Err(); err != nil {
-		return backend.LeaseRecord{}, fmt.Errorf("etcd: Acquire: %w", err)
+		return backend.LeaseRecord{}, wrapErr(ctx, op, err)
 	}
 
-	fenceKey := eb.fenceKey(workID)
-	recordKey := eb.recordKey(workID)
-	liveKey := eb.liveKey(workID)
+	k := b.keys(workID)
+	leaseID := clientv3.NoLease // Granted once, before the first write
+	var expiresAt time.Time
 
-	// ===== STEP 1: Read Existing Fence and Record =====
-	readResp, err := eb.client.Txn(ctx).
-		Then(
-			clientv3.OpGet(fenceKey),
-			clientv3.OpGet(recordKey),
-		).Commit()
-	if err != nil {
-		return backend.LeaseRecord{}, wrapCtx("Acquire", err, ctx)
-	}
-
-	fenceKvs := readResp.Responses[0].GetResponseRange().Kvs
-	recordKvs := readResp.Responses[1].GetResponseRange().Kvs
-
-	var prevState []byte
-	var prevExit backend.ExitMode
-	var prevHolderID string
-
-	if len(fenceKvs) > 0 {
-		prevHolderID = string(fenceKvs[0].Value)
-	}
-	if len(recordKvs) > 0 {
-		var rv recordJSON
-		if err := json.Unmarshal(recordKvs[0].Value, &rv); err != nil {
-			return backend.LeaseRecord{}, fmt.Errorf("etcd: Acquire: unmarshal record: %w", err)
+	succeed := func(token int64) (backend.LeaseRecord, error) {
+		if ttl <= 0 {
+			b.revoke(ctx, leaseID)
 		}
-		prevState = rv.State
-		prevExit = exitModeFromString(rv.ExitMode)
+		return backend.LeaseRecord{
+			WorkID:       workID,
+			HolderID:     holderID,
+			FencingToken: uint64(token),
+			ExpiresAt:    expiresAt,
+		}, nil
 	}
-	if prevHolderID != "" && prevExit == backend.ExitNone {
-		prevExit = backend.ExitExpired
-	}
-
-	// ===== STEP 2: Grant etcd Lease =====
-	grant, err := eb.client.Grant(ctx, clampTTL(ttl))
-	if err != nil {
-		return backend.LeaseRecord{}, wrapCtx("Acquire", err, ctx)
-	}
-
-	// ===== STEP 3: Build New Record =====
-	newRec := recordJSON{
-		State:        prevState,
-		ExitMode:     exitTextNone,
-		PrevExit:     exitModeToString(prevExit),
-		PrevHolderID: prevHolderID,
-		UpdatedAt:    time.Now(),
-	}
-	recBytes, err := json.Marshal(newRec)
-	if err != nil {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return backend.LeaseRecord{}, fmt.Errorf("etcd: Acquire: marshal record: %w", err)
-	}
-
-	// ===== STEP 4: CAS — live key absent and fence unchanged since read =====
-	casConditions := []clientv3.Cmp{
-		clientv3.Compare(clientv3.CreateRevision(liveKey), "=", 0),
-	}
-	if len(fenceKvs) > 0 {
-		casConditions = append(casConditions,
-			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", fenceKvs[0].ModRevision))
-	} else {
-		casConditions = append(casConditions,
-			clientv3.Compare(clientv3.CreateRevision(fenceKey), "=", 0))
-	}
-
-	txnResp, err := eb.client.Txn(ctx).
-		If(casConditions...).
-		Then(
-			clientv3.OpPut(fenceKey, holderID),
-			clientv3.OpPut(liveKey, holderID, clientv3.WithLease(grant.ID)),
-			clientv3.OpPut(recordKey, string(recBytes)),
-		).
-		Else(clientv3.OpGet(liveKey)).
-		Commit()
-	if err != nil {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return backend.LeaseRecord{}, wrapCtx("Acquire", err, ctx)
-	}
-
-	if !txnResp.Succeeded {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		liveKvs := txnResp.Responses[0].GetResponseRange().Kvs
-		if len(liveKvs) > 0 {
-			return backend.LeaseRecord{}, backend.ErrLeaseHeld
+	// The caller gets no token, so a lease that did commit would only block others.
+	fail := func(err error) (backend.LeaseRecord, error) {
+		if leaseID != clientv3.NoLease {
+			b.revoke(ctx, leaseID)
 		}
-		return backend.LeaseRecord{}, fmt.Errorf("etcd: Acquire: %w", errConflict)
+		return backend.LeaseRecord{}, err
 	}
 
-	// ===== STEP 5: Store Lease ID =====
-	eb.setLeaseID(workID, grant.ID)
+	for {
+		// ===== STEP 2: Read the Work ID =====
+		read, err := b.client.Txn(ctx).
+			If(absent(k.live)).
+			Then(clientv3.OpGet(k.fence), clientv3.OpGet(k.exit), clientv3.OpGet(k.updated)).
+			Else(clientv3.OpGet(k.live), clientv3.OpGet(k.fence)).
+			Commit()
+		if err != nil {
+			return fail(wrapErr(ctx, op, err))
+		}
+		if !read.Succeeded {
+			// The live key can be this call's own: the client sent the write
+			// twice, and the second copy found the first one committed.
+			live := keyValue(read, 0)
+			if leaseID != clientv3.NoLease && live != nil && clientv3.LeaseID(live.Lease) == leaseID {
+				return succeed(revisionOf(keyValue(read, 1)))
+			}
+			return fail(backend.ErrLeaseHeld)
+		}
+		fence, exit, updated := keyValue(read, 0), keyValue(read, 1), keyValue(read, 2)
 
-	// ===== STEP 6: Expire Immediately for Non-Positive TTL =====
-	if ttl <= 0 {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
+		// ===== STEP 3: Describe the Previous Holder =====
+		prev := previousExit{Exit: backend.ExitNone.String()}
+		if fence != nil {
+			prev = previousExit{Exit: backend.ExitExpired.String(), HolderID: string(fence.Value)}
+			if exit != nil {
+				prev.Exit = string(exit.Value)
+			}
+		}
+		prevJSON, err := json.Marshal(prev)
+		if err != nil {
+			return fail(wrapErr(ctx, op, err))
+		}
+
+		// ===== STEP 4: Grant the etcd Lease =====
+		if leaseID == clientv3.NoLease {
+			start := time.Now()
+			grant, err := b.client.Grant(ctx, leaseSeconds(ttl))
+			if err != nil {
+				return fail(wrapErr(ctx, op, err))
+			}
+			leaseID = grant.ID
+			expiresAt = start.Add(time.Duration(grant.TTL) * time.Second)
+			if ttl <= 0 {
+				expiresAt = start.Add(ttl)
+			}
+		}
+
+		// ===== STEP 5: Write if Nothing Changed Since the Read =====
+		write, err := b.client.Txn(ctx).
+			If(atRevision(k.updated, revisionOf(updated))).
+			Then(
+				clientv3.OpPut(k.fence, holderID),
+				clientv3.OpPut(k.live, holderID, clientv3.WithLease(leaseID)),
+				clientv3.OpDelete(k.exit),
+				clientv3.OpPut(k.prev, string(prevJSON)),
+				clientv3.OpPut(k.updated, timestamp()),
+			).
+			Commit()
+		if err != nil {
+			return fail(wrapErr(ctx, op, err))
+		}
+		if write.Succeeded {
+			return succeed(write.Header.Revision)
+		}
 	}
-
-	token := uint64(txnResp.Header.Revision)
-	return backend.LeaseRecord{
-		WorkID:       workID,
-		HolderID:     holderID,
-		FencingToken: token,
-		ExpiresAt:    time.Now().Add(ttl),
-	}, nil
 }
 
-func (eb *etcdBackend) Checkpoint(ctx context.Context, record backend.LeaseRecord, state []byte, ttl time.Duration) error {
-	// ===== Check Context =====
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("etcd: Checkpoint: %w", err)
-	}
-
-	fenceKey := eb.fenceKey(record.WorkID)
-	recordKey := eb.recordKey(record.WorkID)
-	liveKey := eb.liveKey(record.WorkID)
-
-	// ===== STEP 1: Read Record and Verify Fence =====
-	readResp, err := eb.client.Txn(ctx).
-		If(
-			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
-			clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
-		).
-		Then(clientv3.OpGet(recordKey)).
-		Else(clientv3.OpGet(fenceKey)).
-		Commit()
-	if err != nil {
-		return wrapCtx("Checkpoint", err, ctx)
-	}
-
-	if !readResp.Succeeded {
-		return backend.ErrFenced
-	}
-
-	// ===== STEP 2: Check Declared Exit =====
-	var existing recordJSON
-	var hasPrev bool
-	recordKvs := readResp.Responses[0].GetResponseRange().Kvs
-	if len(recordKvs) > 0 {
-		hasPrev = true
-		if err := json.Unmarshal(recordKvs[0].Value, &existing); err != nil {
-			return fmt.Errorf("etcd: Checkpoint: unmarshal record: %w", err)
-		}
-		if existing.ExitMode != exitTextNone && existing.ExitMode != "" {
-			return backend.ErrLeaseExpired
-		}
-	}
-
-	// ===== STEP 3: Grant New Lease =====
-	grant, err := eb.client.Grant(ctx, clampTTL(ttl))
-	if err != nil {
-		return wrapCtx("Checkpoint", err, ctx)
-	}
-
-	// ===== STEP 4: Build Updated Record =====
-	var prevExit, prevHolderID string
-	if hasPrev {
-		prevExit = existing.PrevExit
-		prevHolderID = existing.PrevHolderID
-	}
-
-	var storedState []byte
+// Checkpoint stores state and extends the lease by ttl. Returns ErrFenced if the
+// record no longer matches the stored lease, and ErrLeaseExpired, without
+// writing, if the holder has declared an exit with Release. A lease that lapsed
+// with no declared exit and no successor is revived. An error from the client
+// does not mean that nothing was written.
+func (b *etcdBackend) Checkpoint(ctx context.Context, record backend.LeaseRecord, state []byte, ttl time.Duration) error {
+	k := b.keys(record.WorkID)
+	writeState := clientv3.OpDelete(k.state)
 	if len(state) > 0 {
-		storedState = make([]byte, len(state))
-		copy(storedState, state)
+		writeState = clientv3.OpPut(k.state, string(state))
 	}
-
-	newRec := recordJSON{
-		State:        storedState,
-		ExitMode:     exitTextNone,
-		PrevExit:     prevExit,
-		PrevHolderID: prevHolderID,
-		UpdatedAt:    time.Now(),
-	}
-	recBytes, err := json.Marshal(newRec)
-	if err != nil {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return fmt.Errorf("etcd: Checkpoint: marshal record: %w", err)
-	}
-
-	// ===== STEP 5: CAS Write — Fence Must Still Match =====
-	// Known spike limitation: if Release commits between STEP 1 and this CAS,
-	// this write recreates the live key and clears the exit mode, undoing the
-	// Release. The library serializes Checkpoint and Release per work ID, so
-	// this race does not occur in documented usage. Production fix: add record
-	// ModRevision to both Checkpoint and Release CAS conditions.
-	writeResp, err := eb.client.Txn(ctx).
-		If(
-			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
-			clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
-		).
-		Then(
-			clientv3.OpPut(recordKey, string(recBytes)),
-			clientv3.OpPut(liveKey, record.HolderID, clientv3.WithLease(grant.ID)),
-		).
-		Commit()
-	if err != nil {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return wrapCtx("Checkpoint", err, ctx)
-	}
-
-	if !writeResp.Succeeded {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return backend.ErrFenced
-	}
-
-	// ===== STEP 6: Swap Lease — Revoke Old, Store New =====
-	oldID, hadOld := eb.getLeaseID(record.WorkID)
-	eb.setLeaseID(record.WorkID, grant.ID)
-	if hadOld {
-		eb.client.Revoke(ctx, oldID) //nolint:errcheck
-	}
-
-	// ===== STEP 7: Expire Immediately for Non-Positive TTL =====
-	if ttl <= 0 {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-	}
-
-	return nil
+	return b.extend(ctx, "Checkpoint", record, ttl, absent(k.exit), writeState)
 }
 
-func (eb *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, ttl time.Duration) error {
-	// ===== Check Context =====
+// Renew extends the lease by ttl. Returns ErrFenced if the record no longer
+// matches the stored lease, and ErrLeaseExpired if the lease has expired or was
+// released. An error from the client does not mean that nothing was written.
+func (b *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, ttl time.Duration) error {
+	return b.extend(ctx, "Renew", record, ttl, exists(b.key(kindLive, record.WorkID)))
+}
+
+// The extend method attaches the live key of record to a new etcd lease of ttl
+// and applies the extra writes, all in one transaction. That transaction
+// commits only if the record still owns the work ID and condition holds.
+// Otherwise extend returns the reason from lostReason.
+func (b *etcdBackend) extend(ctx context.Context, op string, record backend.LeaseRecord, ttl time.Duration, condition clientv3.Cmp, extra ...clientv3.Op) error {
+	// ===== STEP 1: Check Context =====
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("etcd: Renew: %w", err)
+		return wrapErr(ctx, op, err)
 	}
 
-	fenceKey := eb.fenceKey(record.WorkID)
-	liveKey := eb.liveKey(record.WorkID)
-
-	// ===== STEP 1: Verify Fence and Check Live Key =====
-	resp, err := eb.client.Txn(ctx).
-		If(
-			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
-			clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
-		).
-		Then(clientv3.OpGet(liveKey)).
-		Else(clientv3.OpGet(fenceKey)).
+	// ===== STEP 2: Check the Conditions With a Read =====
+	// The write checks them again. This read comes first because etcd holds a
+	// read until a leader is elected, while a grant sent without a leader can
+	// wait for the whole request timeout.
+	k := b.keys(record.WorkID)
+	conditions := append(ownedBy(k.fence, record), condition)
+	read, err := b.client.Txn(ctx).
+		If(conditions...).
+		Then(clientv3.OpGet(k.fence)).
+		Else(clientv3.OpGet(k.fence)).
 		Commit()
 	if err != nil {
-		return wrapCtx("Renew", err, ctx)
+		return wrapErr(ctx, op, err)
+	}
+	if !read.Succeeded {
+		return lostReason(read, record)
 	}
 
-	if !resp.Succeeded {
-		return backend.ErrFenced
-	}
-
-	liveKvs := resp.Responses[0].GetResponseRange().Kvs
-	if len(liveKvs) == 0 {
-		return backend.ErrLeaseExpired
-	}
-
-	// ===== STEP 2: Grant New Lease with Requested TTL =====
-	grant, err := eb.client.Grant(ctx, clampTTL(ttl))
+	// ===== STEP 3: Grant a New etcd Lease =====
+	grant, err := b.client.Grant(ctx, leaseSeconds(ttl))
 	if err != nil {
-		return wrapCtx("Renew", err, ctx)
+		return wrapErr(ctx, op, err)
 	}
 
-	// ===== STEP 3: CAS — Reattach Live Key to New Lease =====
-	// Known spike limitation: if the live key's etcd lease expires between
-	// STEP 1 and this CAS, the live key is deleted, but the CAS passes
-	// (fence unchanged) and recreates it — reviving a briefly-expired lease.
-	// The race is benign: the holder demonstrated liveness by calling Renew,
-	// and concurrent Acquire is protected by the fence CAS. Production fix:
-	// add CreateRevision(liveKey) != 0 to the CAS conditions and use
-	// determineFenceError on failure.
-	writeResp, err := eb.client.Txn(ctx).
-		If(
-			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
-			clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
-		).
-		Then(
-			clientv3.OpPut(liveKey, record.HolderID, clientv3.WithLease(grant.ID)),
-		).
+	// ===== STEP 4: Move the Live Key to It =====
+	writes := append([]clientv3.Op{
+		clientv3.OpPut(k.live, record.HolderID, clientv3.WithLease(grant.ID), clientv3.WithPrevKV()),
+		clientv3.OpPut(k.updated, timestamp()),
+	}, extra...)
+	write, err := b.client.Txn(ctx).
+		If(conditions...).
+		Then(writes...).
+		Else(clientv3.OpGet(k.fence)).
 		Commit()
 	if err != nil {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return wrapCtx("Renew", err, ctx)
+		// The write may have committed, so the new lease may already carry the
+		// live key. Revoking it would end a healthy lease; an unused one ends
+		// by itself.
+		return wrapErr(ctx, op, err)
+	}
+	if !write.Succeeded {
+		b.revoke(ctx, grant.ID)
+		return lostReason(write, record)
 	}
 
-	if !writeResp.Succeeded {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
-		return backend.ErrFenced
-	}
-
-	// ===== STEP 4: Swap Lease — Revoke Old, Store New =====
-	oldID, hadOld := eb.getLeaseID(record.WorkID)
-	eb.setLeaseID(record.WorkID, grant.ID)
-	if hadOld {
-		eb.client.Revoke(ctx, oldID) //nolint:errcheck
-	}
-
-	// ===== STEP 5: Expire Immediately for Non-Positive TTL =====
+	// ===== STEP 5: Revoke the Lease the Write Displaced =====
+	b.revokeDisplaced(ctx, write.Responses[0].GetResponsePut().PrevKv, grant.ID)
 	if ttl <= 0 {
-		eb.client.Revoke(ctx, grant.ID) //nolint:errcheck
+		b.revoke(ctx, grant.ID)
 	}
-
 	return nil
 }
 
-func (eb *etcdBackend) Release(ctx context.Context, record backend.LeaseRecord, mode backend.ExitMode) error {
-	// ===== Validate Mode =====
+// Release records mode as the holder's declared exit and frees the lease at
+// once. Returns ErrInvalidExitMode for an undeclarable mode, before any other
+// check, ErrFenced if the record no longer matches the stored lease, and
+// ErrLeaseExpired if it matches but has expired or was released. It neither
+// reads nor writes the checkpoint.
+func (b *etcdBackend) Release(ctx context.Context, record backend.LeaseRecord, mode backend.ExitMode) error {
+	const op = "Release"
+
+	// ===== STEP 1: Validate Mode =====
 	if mode != backend.ExitFinished && mode != backend.ExitAbandoned && mode != backend.ExitRetired {
 		return backend.ErrInvalidExitMode
 	}
 
-	// ===== Check Context =====
+	// ===== STEP 2: Check Context =====
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("etcd: Release: %w", err)
+		return wrapErr(ctx, op, err)
 	}
 
-	fenceKey := eb.fenceKey(record.WorkID)
-	recordKey := eb.recordKey(record.WorkID)
-	liveKey := eb.liveKey(record.WorkID)
-
-	// ===== STEP 1: Read Record for Prev Info =====
-	// Known spike limitation: a concurrent Checkpoint between this Get and the
-	// CAS in STEP 3 can write newer state that Release then overwrites. The
-	// library serializes Checkpoint and Release per work ID, so this race does
-	// not occur in documented usage. Production fix: add record ModRevision to
-	// the CAS or split the record into separate keys.
-	getResp, err := eb.client.Get(ctx, recordKey)
-	if err != nil {
-		return wrapCtx("Release", err, ctx)
-	}
-
-	var existing recordJSON
-	if len(getResp.Kvs) > 0 {
-		if err := json.Unmarshal(getResp.Kvs[0].Value, &existing); err != nil {
-			return fmt.Errorf("etcd: Release: unmarshal record: %w", err)
-		}
-	}
-
-	// ===== STEP 2: Build Updated Record =====
-	newRec := recordJSON{
-		State:        existing.State,
-		ExitMode:     exitModeToString(mode),
-		PrevExit:     existing.PrevExit,
-		PrevHolderID: existing.PrevHolderID,
-		UpdatedAt:    time.Now(),
-	}
-	recBytes, err := json.Marshal(newRec)
-	if err != nil {
-		return fmt.Errorf("etcd: Release: marshal record: %w", err)
-	}
-
-	// ===== STEP 3: CAS — Fence + Live Must Exist =====
-	resp, err := eb.client.Txn(ctx).
-		If(
-			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
-			clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
-			clientv3.Compare(clientv3.CreateRevision(liveKey), "!=", 0),
-		).
-		Then(
-			clientv3.OpPut(recordKey, string(recBytes)),
-			clientv3.OpDelete(liveKey),
-		).
-		Else(
-			clientv3.OpGet(fenceKey),
-			clientv3.OpGet(liveKey),
-		).
+	// ===== STEP 3: Check the Conditions With a Read =====
+	// The write checks them again. This read comes first because etcd holds a
+	// read until a leader is elected, while a write sent without a leader can
+	// wait for the whole request timeout.
+	k := b.keys(record.WorkID)
+	conditions := append(ownedBy(k.fence, record), exists(k.live))
+	read, err := b.client.Txn(ctx).
+		If(conditions...).
+		Then(clientv3.OpGet(k.fence)).
+		Else(clientv3.OpGet(k.fence)).
 		Commit()
 	if err != nil {
-		return wrapCtx("Release", err, ctx)
+		return wrapErr(ctx, op, err)
+	}
+	if !read.Succeeded {
+		return lostReason(read, record)
 	}
 
-	if !resp.Succeeded {
-		return eb.determineFenceError(resp, record.HolderID, record.FencingToken, true)
+	// ===== STEP 4: Declare the Exit and Delete the Live Key =====
+	updatedAt := timestamp()
+	write, err := b.client.Txn(ctx).
+		If(conditions...).
+		Then(
+			clientv3.OpDelete(k.live, clientv3.WithPrevKV()),
+			clientv3.OpPut(k.exit, mode.String()),
+			clientv3.OpPut(k.updated, updatedAt),
+		).
+		Else(clientv3.OpGet(k.fence), clientv3.OpGet(k.exit), clientv3.OpGet(k.updated)).
+		Commit()
+	if err != nil {
+		return wrapErr(ctx, op, err)
+	}
+	if !write.Succeeded {
+		// The stored exit can be this call's own: the client sent the write
+		// twice, and the second copy found the first one committed.
+		reason := lostReason(write, record)
+		exit, updated := keyValue(write, 1), keyValue(write, 2)
+		if errors.Is(reason, backend.ErrLeaseExpired) && exit != nil && updated != nil &&
+			string(exit.Value) == mode.String() && string(updated.Value) == updatedAt {
+			return nil
+		}
+		return reason
 	}
 
-	// ===== STEP 4: Revoke Lease =====
-	if leaseID, ok := eb.getLeaseID(record.WorkID); ok {
-		eb.deleteLeaseID(record.WorkID)
-		eb.client.Revoke(ctx, leaseID) //nolint:errcheck
-	}
-
+	// ===== STEP 5: Revoke the etcd Lease =====
+	b.revokeDeleted(ctx, write)
 	return nil
 }
 
-func (eb *etcdBackend) ReadCheckpoint(ctx context.Context, record backend.LeaseRecord) (backend.Checkpoint, error) {
-	// ===== Check Context =====
+// ReadCheckpoint returns the stored checkpoint and how the previous holder
+// exited. Returns ErrFenced if the record's token does not match the stored
+// lease or nothing is stored. State is nil if the last checkpoint was nil or
+// empty, or if there is none. The returned bytes are the caller's own copy.
+func (b *etcdBackend) ReadCheckpoint(ctx context.Context, record backend.LeaseRecord) (backend.Checkpoint, error) {
+	const op = "ReadCheckpoint"
+
+	// ===== STEP 1: Check Context =====
 	if err := ctx.Err(); err != nil {
-		return backend.Checkpoint{}, fmt.Errorf("etcd: ReadCheckpoint: %w", err)
+		return backend.Checkpoint{}, wrapErr(ctx, op, err)
 	}
 
-	fenceKey := eb.fenceKey(record.WorkID)
-	recordKey := eb.recordKey(record.WorkID)
-
-	// ===== STEP 1: Verify Fence Token =====
-	resp, err := eb.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken))).
-		Then(clientv3.OpGet(recordKey)).
+	// ===== STEP 2: Read if the Token Matches =====
+	k := b.keys(record.WorkID)
+	read, err := b.client.Txn(ctx).
+		If(exists(k.fence), atRevision(k.fence, int64(record.FencingToken))).
+		Then(clientv3.OpGet(k.state), clientv3.OpGet(k.prev)).
 		Commit()
 	if err != nil {
-		return backend.Checkpoint{}, wrapCtx("ReadCheckpoint", err, ctx)
+		return backend.Checkpoint{}, wrapErr(ctx, op, err)
 	}
-
-	if !resp.Succeeded {
+	if !read.Succeeded {
 		return backend.Checkpoint{}, backend.ErrFenced
 	}
 
-	// ===== STEP 2: Parse Record =====
-	recordKvs := resp.Responses[0].GetResponseRange().Kvs
-	if len(recordKvs) == 0 {
-		return backend.Checkpoint{PrevExit: backend.ExitNone}, nil
+	// ===== STEP 3: Return Checkpoint =====
+	var checkpoint backend.Checkpoint
+	if state := keyValue(read, 0); state != nil {
+		checkpoint.State = state.Value
 	}
-
-	var rv recordJSON
-	if err := json.Unmarshal(recordKvs[0].Value, &rv); err != nil {
-		return backend.Checkpoint{}, fmt.Errorf("etcd: ReadCheckpoint: unmarshal record: %w", err)
+	if kv := keyValue(read, 1); kv != nil {
+		var prev previousExit
+		if err := json.Unmarshal(kv.Value, &prev); err != nil {
+			return backend.Checkpoint{}, wrapErr(ctx, op, err)
+		}
+		checkpoint.PrevExit = parseExit(prev.Exit)
+		checkpoint.PrevHolderID = prev.HolderID
 	}
-
-	// ===== STEP 3: Normalize State =====
-	var outState []byte
-	if len(rv.State) > 0 {
-		outState = make([]byte, len(rv.State))
-		copy(outState, rv.State)
-	}
-
-	return backend.Checkpoint{
-		State:        outState,
-		PrevExit:     exitModeFromString(rv.PrevExit),
-		PrevHolderID: rv.PrevHolderID,
-	}, nil
+	return checkpoint, nil
 }
 
-func (eb *etcdBackend) Forget(ctx context.Context, record backend.LeaseRecord) error {
-	// ===== Check Context =====
+// Forget deletes everything stored for the record's work ID. Returns ErrFenced
+// if the record no longer matches the stored lease or nothing is stored.
+func (b *etcdBackend) Forget(ctx context.Context, record backend.LeaseRecord) error {
+	const op = "Forget"
+
+	// ===== STEP 1: Check Context =====
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("etcd: Forget: %w", err)
+		return wrapErr(ctx, op, err)
 	}
 
-	fenceKey := eb.fenceKey(record.WorkID)
-	recordKey := eb.recordKey(record.WorkID)
-	liveKey := eb.liveKey(record.WorkID)
-
-	// ===== STEP 1: CAS Delete All Keys =====
-	resp, err := eb.client.Txn(ctx).
-		If(
-			clientv3.Compare(clientv3.ModRevision(fenceKey), "=", int64(record.FencingToken)),
-			clientv3.Compare(clientv3.Value(fenceKey), "=", record.HolderID),
-		).
+	// ===== STEP 2: Delete All Keys =====
+	k := b.keys(record.WorkID)
+	write, err := b.client.Txn(ctx).
+		If(ownedBy(k.fence, record)...).
 		Then(
-			clientv3.OpDelete(fenceKey),
-			clientv3.OpDelete(recordKey),
-			clientv3.OpDelete(liveKey),
+			clientv3.OpDelete(k.live, clientv3.WithPrevKV()),
+			clientv3.OpDelete(k.fence),
+			clientv3.OpDelete(k.exit),
+			clientv3.OpDelete(k.prev),
+			clientv3.OpDelete(k.state),
+			clientv3.OpDelete(k.updated),
 		).
 		Commit()
 	if err != nil {
-		return wrapCtx("Forget", err, ctx)
+		return wrapErr(ctx, op, err)
 	}
-
-	if !resp.Succeeded {
+	if !write.Succeeded {
 		return backend.ErrFenced
 	}
 
-	// ===== STEP 2: Revoke Lease =====
-	if leaseID, ok := eb.getLeaseID(record.WorkID); ok {
-		eb.deleteLeaseID(record.WorkID)
-		eb.client.Revoke(ctx, leaseID) //nolint:errcheck
-	}
-
+	// ===== STEP 3: Revoke the etcd Lease =====
+	b.revokeDeleted(ctx, write)
 	return nil
 }
 
-func (eb *etcdBackend) Sweep(ctx context.Context, opts backend.SweepOptions) (int64, error) {
-	// ===== Check Context =====
+// Sweep deletes work IDs whose last write is older than opts.Retention: retired
+// ones, and with opts.IncludeExpired also those that lapsed with no declared
+// exit. It never deletes a held lease, and it skips a work ID that changes while
+// Sweep runs. Returns the number deleted. If a request fails, Sweep returns the
+// number deleted so far with the error.
+func (b *etcdBackend) Sweep(ctx context.Context, opts backend.SweepOptions) (int64, error) {
+	const op = "Sweep"
+
+	// ===== STEP 1: Check Context =====
 	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("etcd: Sweep: %w", err)
+		return 0, wrapErr(ctx, op, err)
 	}
 
-	fencePrefix := eb.prefix + "fence/"
-
-	// ===== STEP 1: Scan All Fence Keys =====
-	fenceResp, err := eb.client.Get(ctx, fencePrefix, clientv3.WithPrefix())
-	if err != nil {
-		return 0, wrapCtx("Sweep", err, ctx)
-	}
-
-	now := time.Now()
 	var deleted int64
-
-	// ===== STEP 2: Evaluate Each Work ID =====
-	for _, fenceKv := range fenceResp.Kvs {
-		workID := string(fenceKv.Key)[len(fencePrefix):]
-		recordKey := eb.recordKey(workID)
-		liveKey := eb.liveKey(workID)
-
-		// Read record and live key.
-		readResp, err := eb.client.Txn(ctx).
-			Then(
-				clientv3.OpGet(recordKey),
-				clientv3.OpGet(liveKey),
-			).Commit()
+	first := b.key(kindUpdated, "")
+	end := clientv3.GetPrefixRangeEnd(first)
+	for {
+		// ===== STEP 2: Read a Page of Update Times =====
+		page, err := b.client.Get(ctx, first, clientv3.WithRange(end), clientv3.WithLimit(sweepPageSize))
 		if err != nil {
-			return deleted, wrapCtx("Sweep", err, ctx)
+			return deleted, wrapErr(ctx, op, err)
 		}
 
-		recordKvs := readResp.Responses[0].GetResponseRange().Kvs
-		liveKvs := readResp.Responses[1].GetResponseRange().Kvs
-
-		// Currently held — skip.
-		if len(liveKvs) > 0 {
-			continue
-		}
-
-		if len(recordKvs) == 0 {
-			continue
-		}
-
-		var rv recordJSON
-		if err := json.Unmarshal(recordKvs[0].Value, &rv); err != nil {
-			continue
-		}
-
-		// Retention check — strictly older than retention.
-		if now.Sub(rv.UpdatedAt) <= opts.Retention {
-			continue
-		}
-
-		// Exit mode check.
-		em := exitModeFromString(rv.ExitMode)
-		if em != backend.ExitRetired && !(opts.IncludeExpired && em == backend.ExitNone) {
-			continue
-		}
-
-		// ===== STEP 3: CAS Delete — Fence Unchanged and Live Still Absent =====
-		delResp, err := eb.client.Txn(ctx).
-			If(
-				clientv3.Compare(clientv3.ModRevision(string(fenceKv.Key)), "=", fenceKv.ModRevision),
-				clientv3.Compare(clientv3.CreateRevision(liveKey), "=", 0),
-			).
-			Then(
-				clientv3.OpDelete(string(fenceKv.Key)),
-				clientv3.OpDelete(recordKey),
-				clientv3.OpDelete(liveKey),
-			).Commit()
+		// ===== STEP 3: Delete What Is Due =====
+		n, err := b.sweepDue(ctx, b.findDue(page.Kvs, opts.Retention), opts.IncludeExpired)
+		deleted += n
 		if err != nil {
-			return deleted, wrapCtx("Sweep", err, ctx)
-		}
-		if !delResp.Succeeded {
-			continue
+			return deleted, wrapErr(ctx, op, err)
 		}
 
-		if leaseID, ok := eb.getLeaseID(workID); ok {
-			eb.deleteLeaseID(workID)
-			eb.client.Revoke(ctx, leaseID) //nolint:errcheck
+		// ===== STEP 4: Continue After the Last Key =====
+		if !page.More || len(page.Kvs) == 0 {
+			return deleted, nil
 		}
-
-		deleted++
+		first = string(page.Kvs[len(page.Kvs)-1].Key) + "\x00"
 	}
-
-	return deleted, nil
 }
 
-// determineFenceError examines the Else results of a failed txn to return
-// the correct sentinel error.
-func (eb *etcdBackend) determineFenceError(resp *clientv3.TxnResponse, holderID string, token uint64, checkLive bool) error {
-	fenceKvs := resp.Responses[0].GetResponseRange().Kvs
-	if len(fenceKvs) == 0 {
-		return backend.ErrFenced
+// The dueWork type is a work ID whose retention has passed.
+type dueWork struct {
+	workID   string
+	revision int64 // Mod revision of the updated key when it was read
+}
+
+// The findDue method returns the work IDs in updated, a list of updated keys,
+// whose time is more than retention ago. A value that is not a time is skipped.
+func (b *etcdBackend) findDue(updated []*mvccpb.KeyValue, retention time.Duration) []dueWork {
+	now := time.Now()
+	var due []dueWork
+	for _, kv := range updated {
+		at, err := time.Parse(time.RFC3339Nano, string(kv.Value))
+		if err != nil || now.Sub(at) <= retention {
+			continue
+		}
+		due = append(due, dueWork{
+			workID:   strings.TrimPrefix(string(kv.Key), b.key(kindUpdated, "")),
+			revision: kv.ModRevision,
+		})
 	}
-	kv := fenceKvs[0]
-	if kv.ModRevision != int64(token) || string(kv.Value) != holderID {
-		return backend.ErrFenced
+	return due
+}
+
+// The sweepDue method deletes the work IDs in due, which must be sorted by work
+// ID, that are not held and are retired, or that lapsed with no declared exit if
+// includeExpired is set. Returns the number deleted, also when a request fails.
+func (b *etcdBackend) sweepDue(ctx context.Context, due []dueWork, includeExpired bool) (int64, error) {
+	if len(due) == 0 {
+		return 0, nil
 	}
-	if checkLive && len(resp.Responses) > 1 {
-		liveKvs := resp.Responses[1].GetResponseRange().Kvs
-		if len(liveKvs) == 0 {
-			return backend.ErrLeaseExpired
+
+	// ===== STEP 1: Read Live Keys and Exits of the Whole Range =====
+	from, to := due[0].workID, due[len(due)-1].workID+"\x00"
+	read, err := b.client.Txn(ctx).
+		Then(
+			clientv3.OpGet(b.key(kindLive, from), clientv3.WithRange(b.key(kindLive, to)), clientv3.WithKeysOnly()),
+			clientv3.OpGet(b.key(kindExit, from), clientv3.WithRange(b.key(kindExit, to))),
+		).
+		Commit()
+	if err != nil {
+		return 0, err
+	}
+	held := make(map[string]bool)
+	for _, kv := range read.Responses[0].GetResponseRange().Kvs {
+		held[string(kv.Key)] = true
+	}
+	exits := make(map[string]string)
+	for _, kv := range read.Responses[1].GetResponseRange().Kvs {
+		exits[string(kv.Key)] = string(kv.Value)
+	}
+
+	// ===== STEP 2: Delete Each Work ID That Is Still Unchanged =====
+	var deleted int64
+	for _, d := range due {
+		k := b.keys(d.workID)
+		if held[k.live] {
+			continue
+		}
+		exit, declared := exits[k.exit]
+		if declared && exit != backend.ExitRetired.String() {
+			continue
+		}
+		if !declared && !includeExpired {
+			continue
+		}
+		write, err := b.client.Txn(ctx).
+			If(atRevision(k.updated, d.revision)).
+			Then(
+				clientv3.OpDelete(k.fence),
+				clientv3.OpDelete(k.exit),
+				clientv3.OpDelete(k.prev),
+				clientv3.OpDelete(k.state),
+				clientv3.OpDelete(k.updated),
+			).
+			Commit()
+		if err != nil {
+			return deleted, err
+		}
+		if write.Succeeded {
+			deleted++
 		}
 	}
-	return backend.ErrFenced
+	return deleted, nil
 }
