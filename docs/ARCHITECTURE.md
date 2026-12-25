@@ -14,6 +14,7 @@ library does and why it is built the way it is.
 - [Project Structure](#project-structure)
 - [API Architecture](#api-architecture)
 - [PostgreSQL Backend](#postgresql-backend)
+- [etcd Backend](#etcd-backend)
 - [In-Memory Backend](#in-memory-backend)
 - [Renewal Loop](#renewal-loop)
 - [Acquire Flow](#acquire-flow)
@@ -130,7 +131,7 @@ before adopting the library avoids incorrect assumptions about what the library 
 
 If Worker A calls Stripe, sends an email, or writes to S3 during a step, and then crashes
 before checkpointing, Worker B will re-execute that step from the last checkpoint. The external
-mutation may fire twice. `ErrFenced` stops stale checkpoint writes to PostgreSQL — it does not
+mutation may fire twice. `ErrFenced` stops stale checkpoint writes to the lease store — it does not
 stop a zombie worker from making an external API call between lease expiry and its next
 `Checkpoint` or `Renew` call.
 
@@ -212,7 +213,8 @@ executes draws from the sequence, including attempts that find the lease held an
 `ErrLeaseHeld`. An empty `workID`, or a context that is already done when an attempt starts,
 returns before anything is sent to the database and draws nothing. The in-memory backend
 advances one counter per instance, only on a successful acquire, so the tokens of one work ID
-still skip when another work ID acquires in between.
+still skip when another work ID acquires in between. On etcd the token is the cluster revision of
+the acquisition, so every write to the cluster leaves a gap.
 Gaps in the token sequence are expected and carry no operational meaning; callers must not
 assume consecutive token values.
 
@@ -268,8 +270,9 @@ on every write to the lease store. Callers own checkpoint serialization, claim s
 recovery logic, and external idempotency. This boundary is intentional — the library cannot
 fence what it does not own.
 
-**4. Backend is single-attempt; core owns retry.** Backend methods map to single storage
-operations. Retry policy lives in the library core and is consistent across all backends. See
+**4. Backend is single-attempt; core owns retry.** A backend method makes one attempt and never
+waits for a held lease. Retry policy lives in the library core and is consistent across all
+backends. See
 [ADR-0006](adr/0006-backend-acquire-single-attempt.md).
 
 **5. No resource ownership surprise.** `postgres.New(db)` does not close `db`. The caller
@@ -284,9 +287,9 @@ See [ADR-0007](adr/0007-observer-config-field.md).
 **7. The code is the documentation.** Exported identifiers are documented, packages have doc
 comments, comments explain why not what, errors carry context, interfaces specify contracts.
 
-**8. Test at the interface boundary.** The `Backend` interface makes both the PostgreSQL and
-in-memory backends fully testable in isolation. Integration tests for PostgreSQL require a real
-database. Unit tests for the library core use the in-memory backend or mockgen-generated mocks.
+**8. Test at the interface boundary.** The `Backend` interface makes every backend fully testable
+in isolation. Integration tests for PostgreSQL and etcd require a running server.
+Unit tests for the library core use the in-memory backend or mockgen-generated mocks.
 
 **9. Higher-level packages are additive, not modifying.** `worker.Runner`, `leader`, and `pool`
 build on `worklease.Lease` without modifying the core API surface. Each package addresses a
@@ -301,8 +304,9 @@ specific use-case shape; callers use only what they need.
 | `github.com/aetomala/worklease` | `Lease` interface, `Token`, options, errors, `New` constructor | v0.1 |
 | `github.com/aetomala/worklease/backend` | `Backend` interface and `LeaseRecord` type, implemented by backend authors | v0.1 |
 | `github.com/aetomala/worklease/backend/postgres` | PostgreSQL-backed production backend | v0.1 |
+| `github.com/aetomala/worklease/backend/etcd` | etcd-backed production backend | v1.1 |
 | `github.com/aetomala/worklease/backend/memory` | In-memory backend for testing; supports clock injection | v0.1 |
-| `github.com/aetomala/worklease/backend/conformance` | Backend-agnostic `RunSuite` enforcing memory/Postgres parity | v0.4 |
+| `github.com/aetomala/worklease/backend/conformance` | Backend-agnostic `RunSuite` that every backend must pass | v0.4 |
 | `github.com/aetomala/worklease/worker` | `Runner` — manages acquire/checkpoint/release lifecycle | v0.2 |
 | `github.com/aetomala/worklease/checkpoint` | `Codec` interface and typed `Encode[T]`/`Decode[T]` helpers | v0.2 |
 | `github.com/aetomala/worklease/leader` | `Elect` — simplified leader election without checkpoint state | v0.3 |
@@ -328,6 +332,9 @@ worklease/
 │   │   ├── postgres.go     # PostgreSQL backend implementation
 │   │   ├── schema.sql      # CREATE TABLE statement
 │   │   └── postgres_test.go
+│   ├── etcd/                   # v1.1
+│   │   ├── doc.go              # Package documentation
+│   │   └── etcd.go             # etcd backend implementation
 │   └── memory/
 │       ├── memory.go       # In-memory backend; Clock interface, Option, WithClock; defensive slice copies
 │       └── memory_test.go
@@ -340,10 +347,12 @@ worklease/
 ├── pool/               # v0.3
 │   └── pool.go         # Pool, WorkFn, PermanentError, Permanent, Observer, Config, New, sentinels
 ├── internal/
+│   ├── overlap/
+│   │   └── overlap.go      # Specs for overlapping calls, run by every backend (v1.1)
 │   └── testutil/
 │       ├── mock_backend.go # Generated Backend mock (mockgen)
 │       └── mock_lease.go   # Generated Lease + LeaseObserver mocks (mockgen)
-├── integration/        # worker, leader and pool specs on both backends (v0.7)
+├── integration/        # worker, leader and pool specs on every backend (v0.7)
 ├── examples/
 │   ├── subscription-cancellation/
 │   ├── cross-tenant-migration/
@@ -357,7 +366,8 @@ worklease/
 ```
 
 **Why so little `internal/`?** This is a library, and everything the caller needs is exported.
-Only the generated mocks live under `internal/testutil`, which importers cannot use (ADR-0019).
+Only the generated mocks (`internal/testutil`) and the shared specs for overlapping calls
+(`internal/overlap`) live there, where importers cannot use them (ADR-0019, ADR-0021).
 The `backend` package is public by design: it defines the `Backend` interface that third-party
 backend authors implement.
 
@@ -523,16 +533,18 @@ type Backend interface {
 }
 ```
 
-All backend methods are single-attempt. The backend never retries. This is a hard contract —
-see [ADR-0006](adr/0006-backend-acquire-single-attempt.md).
+All backend methods are single-attempt: a backend never waits for a held lease. This is a hard
+contract — see [ADR-0006](adr/0006-backend-acquire-single-attempt.md), whose v1.1 amendment covers
+a backend that has to read before it writes.
 
 `Backend` does not include `Close`. See [ADR-0001](adr/0001-backend-interface-no-close.md).
 
 **Slice ownership.** `Checkpoint` must not retain a reference to the caller's `state` slice
 after returning, and `ReadCheckpoint` must return a fresh allocation — never the stored backing
 array. This gives checkpoint state value semantics regardless of backend: the caller owns the
-slices it passes and receives, the backend owns its stored copy. The PostgreSQL backend is
-compliant by `BYTEA` serialization; the in-memory backend makes explicit `copy()` calls. See
+slices it passes and receives, the backend owns its stored copy. The PostgreSQL and etcd backends
+are compliant because the state crosses the network; the in-memory backend makes explicit `copy()`
+calls. See
 [ADR-0014](adr/0014-backend-slice-ownership-contract.md).
 
 **Non-positive TTL.** `Acquire` with a non-positive `ttl` must produce an already-expired
@@ -719,6 +731,47 @@ deleted (ADR-0016, amended by ADR-0018).
 
 ---
 
+## etcd Backend
+
+`backend/etcd` stores six keys per work ID under a common prefix (default `worklease/`).
+[ADR-0021](adr/0021-etcd-backend.md) records the reasons for this design.
+
+| Key | Holds |
+|---|---|
+| `fence/<workID>` | The holder ID. Its modification revision is the fencing token |
+| `live/<workID>` | The holder ID, attached to an etcd lease. The lease is held exactly while this key exists |
+| `exit/<workID>` | The declared exit. Absent until the current holder calls `Release` |
+| `prev/<workID>` | JSON: the previous holder's exit and ID |
+| `state/<workID>` | The checkpoint bytes. Absent when the state is nil or empty |
+| `updated/<workID>` | The time of the last `Acquire`, `Checkpoint`, `Renew` or `Release` |
+
+Each write is one etcd transaction that commits only under the conditions below. When they fail,
+the method returns `ErrFenced` if the fence key does not match and `ErrLeaseExpired` otherwise;
+`Acquire` reads again instead, and `Sweep` skips the work ID.
+
+| Method | Conditions | Writes |
+|---|---|---|
+| `Acquire` | `updated` unchanged since it was read, and no live key at that read | `fence`, `live`, `prev`, `updated`; deletes `exit` |
+| `Checkpoint` | fence matches, no `exit` key | `state`, `live`, `updated` |
+| `Renew` | fence matches, `live` exists | `live`, `updated` |
+| `Release` | fence matches, `live` exists | `exit`, `updated`; deletes `live` |
+| `Forget` | fence matches | deletes all six |
+| `Sweep` | `updated` unchanged since it was read, and no live key at that read | deletes all but `live` |
+
+**Extending a lease.** etcd keepalive ignores the TTL a caller asks for, so `Checkpoint` and `Renew`
+grant a new etcd lease, attach the live key to it in the write transaction, and revoke the lease
+that the same transaction reports as displaced. After a failed write they revoke nothing, because
+the write may have committed.
+
+**Reading first.** `Checkpoint`, `Renew` and `Release` check their conditions with a read before
+they write. etcd holds a read until the cluster has a leader, while a grant sent without a leader
+can wait for the whole request timeout.
+
+**Expiry.** etcd deletes the live key when its lease ends, so no clock comparison decides whether a
+lease is held. `Sweep` does compare the stored `updated` time with the sweeping worker's clock.
+
+---
+
 ## In-Memory Backend
 
 The in-memory backend passes the same conformance suite as the PostgreSQL backend, and its fencing tokens are monotonic in the same way; its sequence advances only on a successful acquire (see Global Fencing Sequence below).
@@ -740,15 +793,15 @@ field advanced by `seq.Add(1)` on every successful acquire — rather than a per
 (ADR-0016). Tokens are strictly increasing across all work IDs on the instance and are never
 reset for its lifetime. The counter is per `memory.New()` instance: two independent instances
 have independent counters, mirroring one Postgres sequence per database rather than a
-process-global counter. The conformance suite asserts this global monotonicity on both backends.
+process-global counter. The conformance suite asserts this global monotonicity on every backend.
 
 ### Slice Ownership
 
 `Checkpoint` copies the incoming `state` into storage rather than aliasing the caller's slice,
 and `ReadCheckpoint` returns a fresh copy of the stored bytes. Without these copies, mutating a
 slice after `Checkpoint` — or mutating a `ReadCheckpoint` result — would silently corrupt stored
-state. The PostgreSQL backend is immune to this via `BYTEA` serialization, so the copies make the
-two backends behave identically; the conformance suite enforces it. See
+state. The PostgreSQL and etcd backends are immune to this because the state crosses the network,
+so the copies make the backends behave identically; the conformance suite enforces it. See
 [ADR-0014](adr/0014-backend-slice-ownership-contract.md).
 
 ### Clock Injection
@@ -1386,18 +1439,42 @@ Integration tests verify the SQL operations that are not testable with the in-me
 expiry semantics via `NOW()`, the `ON CONFLICT` upsert behavior, `TIMESTAMPTZ` precision, and
 the two-step `Renew`, `Checkpoint`, and `Release` disambiguation paths.
 
-The `integration/` suite runs every `worker`, `leader`, and `pool` composition spec twice: on
-the in-memory backend and, when `WORKLEASE_TEST_POSTGRES_DSN` is set, on PostgreSQL (v0.7,
-#87). The PostgreSQL run uses its own schema, `worklease_integration`, so it never touches the
+The `integration/` suite runs every `worker`, `leader`, and `pool` composition spec on the
+in-memory backend, on PostgreSQL when `WORKLEASE_TEST_POSTGRES_DSN` is set (v0.7, #87), and on
+etcd when `WORKLEASE_TEST_ETCD_ENDPOINTS` is set (v1.1).
+The PostgreSQL run uses its own schema, `worklease_integration`, so it never touches the
 tables of the `backend/postgres` suite running in parallel, and it resets every spec from
 `backend/postgres/schema.sql`. Specs expire a lease through the harness: the memory harness
-advances its clock, and the PostgreSQL harness moves `expires_at` into the past.
-`WORKLEASE_REQUIRE_POSTGRES` turns a missing DSN into a failure instead of a skip in both suites.
+advances its clock, the PostgreSQL harness moves `expires_at` into the past, and the etcd harness
+revokes the etcd lease that holds the live key.
+`WORKLEASE_REQUIRE_POSTGRES` turns a missing DSN into a failure instead of a skip in both suites,
+and `WORKLEASE_REQUIRE_ETCD` does the same for missing etcd endpoints.
+
+### Integration Tests — etcd Backend
+
+`backend/etcd` requires a running etcd. Set `WORKLEASE_TEST_ETCD_ENDPOINTS` to a comma-separated
+list of client URLs:
+
+```bash
+WORKLEASE_TEST_ETCD_ENDPOINTS=http://localhost:2379 go test ./backend/etcd/...
+```
+
+The overlap specs in that package hold one request at a chosen point with a gRPC interceptor and run
+another operation inside the gap. With `WORKLEASE_TEST_ETCD_BIN` set to the path of an `etcd`
+binary, one more spec starts a three-node cluster on local ports and kills its leader while 64
+leases are held.
+
+### Overlapping Calls
+
+`internal/overlap` holds the specs for calls that overlap on one work ID, such as `Renew` with
+`Release`. The memory, PostgreSQL and etcd suites all run them. They are not part of
+`backend/conformance`, which tightens only in a major release
+([ADR-0015](adr/0015-backend-conformance-suite.md), [ADR-0021](adr/0021-etcd-backend.md)).
 
 ### Backend Conformance Suite
 
-`backend/conformance` provides a single, backend-agnostic specification that both backends must
-pass, so memory-vs-Postgres parity is enforced structurally rather than discovered one bug at a
+`backend/conformance` provides a single, backend-agnostic specification that every backend must
+pass, so parity between backends is enforced structurally rather than discovered one bug at a
 time. `RunSuite` takes a factory and returns a Ginkgo spec tree; each backend's test file wires
 it in:
 
@@ -1416,7 +1493,7 @@ var _ = Describe("conformance", conformance.RunSuite(func() backend.Backend {
 ```
 
 The factory yields a clean backend per spec. Expiry is exercised with a non-positive TTL — no
-clock injection — so the same specs run identically on both backends. From this module the
+clock injection — so the same specs run identically on every backend. From this module the
 package imports only `backend`, never the root package or a concrete backend (it also imports
 Ginkgo and Gomega). The suite locks the historical parity bugs
 (issues #13/#14/#15) and the [ADR-0014](adr/0014-backend-slice-ownership-contract.md)
@@ -1425,9 +1502,10 @@ slice-aliasing invariants. A new backend must pass it before it is considered co
 
 ### Race Detection and CI
 
-All tests run with `-race`. The CI pipeline runs four jobs: `lint + gofmt + go mod tidy +
+All tests run with `-race`. The CI pipeline runs five jobs: `lint + gofmt + go mod tidy +
 govulncheck`, `test + postgres service container` (a matrix over Go 1.26.x and 1.27.x and the
 lib/pq and pgx v5 drivers, selected by `WORKLEASE_TEST_POSTGRES_DRIVER`),
+`etcd` (the backend and integration suites on etcd 3.5, 3.6 and 3.7),
 `build examples` (which also runs each example with a 60-second limit), and, on pull requests only,
 `API compatibility`, which runs a pinned `gorelease` against the newest `v*` tag and fails on an
 incompatible change to the exported API other than a method added to an interface that ADR-0020
@@ -1445,7 +1523,7 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 
 ## Residual Risks
 
-**R1 — Clock skew across workers.** Lease expiry is decided by the database clock: `Acquire`, `Renew`, and `Release` compare `expires_at` with the server's `NOW()`. The renewal goroutine bounds its retries with a local monotonic window (acquire start plus TTL, advanced after each successful `Renew`), so a local clock that runs slow relative to the database can let a holder believe its lease is live slightly longer than storage does. Fencing still rejects its writes once a successor acquires. The one-millisecond past offset that `Release` writes (ADR-0012) assumes at least millisecond clock resolution. Since v0.7 the holder's window never compares the database clock with its own: it starts at the local start of the acquiring call plus TTL (#117), and the database computes the stored expiry from its own time when it runs the statement, which is never earlier. A constant clock offset in either direction therefore cannot shorten or extend the window. A database clock that steps forward during a lease (an NTP step, a VM clock resync) or runs fast can still expire the lease before the holder's window closes, so a successor may acquire while the old holder's `renewCtx` is live; fencing then rejects the old holder's writes. This was already true of every renewed window. The memory backend with an injected `Clock` behaves the same way when the clock is advanced: storage frees the lease while the holder's window stays open.
+**R1 — Clock skew across workers.** On PostgreSQL, lease expiry is decided by the database clock: `Acquire`, `Renew`, and `Release` compare `expires_at` with the server's `NOW()`. The renewal goroutine bounds its retries with a local monotonic window (acquire start plus TTL, advanced after each successful `Renew`), so a local clock that runs slow relative to the database can let a holder believe its lease is live slightly longer than storage does. Fencing still rejects its writes once a successor acquires. The one-millisecond past offset that `Release` writes (ADR-0012) assumes at least millisecond clock resolution. Since v0.7 the holder's window never compares the database clock with its own: it starts at the local start of the acquiring call plus TTL (#117), and the database computes the stored expiry from its own time when it runs the statement, which is never earlier. A constant clock offset in either direction therefore cannot shorten or extend the window. A database clock that steps forward during a lease (an NTP step, a VM clock resync) or runs fast can still expire the lease before the holder's window closes, so a successor may acquire while the old holder's `renewCtx` is live; fencing then rejects the old holder's writes. This was already true of every renewed window. The memory backend with an injected `Clock` behaves the same way when the clock is advanced: storage frees the lease while the holder's window stays open. On etcd, no worker or client clock decides expiry: the server ends the lease that holds the live key. It starts counting when it grants the lease, which is never earlier than the start of the call.
 
 **R2 — Renewal goroutine leak on a missed `stopRenewal`.** If a caller of `StartRenewal` never calls `stopRenewal()`, the goroutine runs until the parent context is cancelled, the lease is fenced, or the lease window closes. Call `defer stopRenewal()` immediately after `StartRenewal`. `worker.Runner` and `leader.Elect` do this themselves. Since v0.7, `stopRenewal` does not wait for an in-flight `Renew`: at most one abandoned backend call per `StartRenewal` may outlive it, ending when that call ends — for lib/pq on a half-open connection, when TCP keepalive gives up.
 
@@ -1468,6 +1546,8 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 **R11 — Degraded handoff accuracy during a v0.5 → v0.6 rolling upgrade.** Closed in v0.7: `schema.sql` no longer has the `clean_handoff` column (#86), and the `UPGRADING.md` step that drops it from existing tables runs only after no v0.5 process remains. Until that step, the v0.6 notes apply: v0.5 processes neither write `exit_mode` nor capture `prev_exit_mode` and `prev_holder_id`, and `Vacuum.Sweep` must not run while they share the table.
 
 **R12 — PostgreSQL isolation level.** Every backend statement runs at the session's `default_transaction_isolation`. The backend requires READ COMMITTED, the PostgreSQL default (#89). Under REPEATABLE READ or SERIALIZABLE, a contended `Acquire`, and racing `Renew` or `Release` calls, fail with SQLSTATE 40001 instead of returning `ErrLeaseHeld` or succeeding, so `WithWaitForLease` stops waiting and `pool` backs off as if on failure. Fencing is unaffected: a serialization failure never reports success. The backend does not check the level; pin it per role (see the `backend/postgres` package documentation).
+
+**R13 — An etcd leader change can use up a short lease window.** A request in flight when the leader fails can take the server's request timeout to fail: 5 seconds plus twice the election timeout, 7 seconds by default. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. If the TTL minus the renewal interval is not longer than that, the holder's window can close before a second attempt. Fencing is unaffected. Choose a TTL that leaves room for a retry; the README gives an example.
 
 ---
 
@@ -1583,10 +1663,14 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 - State which `Acquire` attempts draw from the fencing sequence (#159)
 - Add a security policy, a code of conduct, issue and pull request templates, and Dependabot for GitHub Actions (#161)
 
+### v1.1 — In development
+
+- Add an etcd backend, tested on etcd 3.5, 3.6 and 3.7 (#166, ADR-0021)
+- Run specs for overlapping calls on every backend (#166)
+
 ### Unscheduled (post-1.0)
 
 - Redis backend
-- etcd backend
 
 ---
 
@@ -1602,7 +1686,7 @@ the decision made, and the consequences — including the alternatives that were
 | [0003](adr/0003-checkpoint-serialization-raw-bytes.md) | Checkpoint serialization is raw []byte — caller owns the format | Accepted |
 | [0004](adr/0004-renewal-loop-managed-goroutine.md) | StartRenewal is a managed goroutine returning (renewCtx, stopRenewal) (amended v0.7: `stopRenewal` does not wait for an in-flight `Renew`) | Accepted |
 | [0005](adr/0005-acquire-default-returns-err-lease-held.md) | Acquire returns ErrLeaseHeld immediately by default; wait+retry is opt-in | Accepted |
-| [0006](adr/0006-backend-acquire-single-attempt.md) | Backend.Acquire is single-attempt; the wait+retry loop lives in library core | Accepted |
+| [0006](adr/0006-backend-acquire-single-attempt.md) | Backend.Acquire is single-attempt; the wait+retry loop lives in library core (amended v1.1: a backend may re-evaluate a lost race within one attempt) | Accepted |
 | [0007](adr/0007-observer-config-field.md) | LeaseObserver injected via Config field; nil installs no-op (amended v0.7: `OnForget`; `Vacuum` has its own `VacuumObserver`) | Accepted |
 | [0008](adr/0008-clock-interface-memory-backend.md) | Clock interface for in-memory backend testability | Accepted |
 | [0009](adr/0009-checkpoint-subpackage-codec-interface.md) | checkpoint subpackage with Codec interface and generic helpers | Accepted |
@@ -1611,19 +1695,20 @@ the decision made, and the consequences — including the alternatives that were
 | [0012](adr/0012-release-expires-lease-immediately.md) | Release expires the lease immediately — successor acquires without TTL wait (amended v0.6: declared exit modes; amended v0.7: `clean_handoff` dropped, 1ms TTL floor) | Accepted |
 | [0013](adr/0013-renewal-goroutine-retry-policy.md) | Renewal goroutine retry policy bounded by the lease window (amended v0.6: window tracking, terminal `ErrLeaseExpired`; amended v0.7: per-attempt deadline, window enforced on a timer) | Accepted |
 | [0014](adr/0014-backend-slice-ownership-contract.md) | Backend slice ownership contract — defensive copies required | Accepted |
-| [0015](adr/0015-backend-conformance-suite.md) | Backend conformance suite — RunSuite against all backends (amended v0.7: `integration/` runs on both backends) | Accepted |
+| [0015](adr/0015-backend-conformance-suite.md) | Backend conformance suite — RunSuite against all backends (amended v0.7: `integration/` runs on every backend; amended v1.1: specs for overlapping calls live in `internal/overlap`) | Accepted |
 | [0016](adr/0016-row-lifecycle-global-fencing-sequence.md) | Row lifecycle: global fencing sequence (v0.5); retention — `Forget` / `Vacuum.Sweep` (v0.6; amended v0.6: retention keys on declared exits; amended v0.7: `NewVacuum(b, cfg)`, observable retention) | Accepted |
 | [0017](adr/0017-schema-migration-caller-owned.md) | Schema migration remains caller-owned | Accepted |
 | [0018](adr/0018-explicit-lease-exit-modes.md) | Explicit lease exit modes — holders declare how they exit; successors read `PrevExit` (amended v0.7: `clean_handoff` dropped) | Accepted |
 | [0019](adr/0019-v0.8-api-audit.md) | 1.0 API audit — sentinels in `backend`, `internal/testutil`, exported no-op observers, interface growth policy | Accepted |
 | [0020](adr/0020-v1-compatibility-promise.md) | v1 compatibility promise — error text, interface growth, defaults, schema, supported Go, deprecation, conformance suite (amended v1.0.1: the compatibility check runs on every pull request; the PostgreSQL suites run on lib/pq and pgx) | Accepted |
+| [0021](adr/0021-etcd-backend.md) | etcd backend — key layout, write conditions, lease handling, supported versions | Accepted |
 
 ADR-0007 and ADR-0010 carry v0.4 amendments (observer event-struct redesign; leader lifecycle
 callbacks). ADR-0004 and ADR-0005 carry v0.5 amendments (renewal bounded retry; acquire ctx.Err()
 propagation). ADR-0013 shipped in v0.5; ADR-0016's global-fencing-sequence component shipped in
 v0.5, and its retention component (`Forget` / `Vacuum.Sweep`) is Accepted for v0.6. ADR-0018
 (explicit exit modes) is Accepted for v0.6 and carries dated amendments to ADR-0010, ADR-0011,
-ADR-0012, ADR-0013, and ADR-0016. v0.7 adds dated amendments to ADR-0002, ADR-0004, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, and ADR-0018. v0.8 adds ADR-0019 and dated amendments to ADR-0007, ADR-0011, and ADR-0015. v1.0 adds ADR-0020 and dated amendments to ADR-0019. v1.0.1 adds dated amendments to ADR-0020.
+ADR-0012, ADR-0013, and ADR-0016. v0.7 adds dated amendments to ADR-0002, ADR-0004, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, and ADR-0018. v0.8 adds ADR-0019 and dated amendments to ADR-0007, ADR-0011, and ADR-0015. v1.0 adds ADR-0020 and dated amendments to ADR-0019. v1.0.1 adds dated amendments to ADR-0020. v1.1 adds ADR-0021 and dated amendments to ADR-0006 and ADR-0015.
 
 ---
 
