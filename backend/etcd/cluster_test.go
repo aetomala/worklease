@@ -24,8 +24,10 @@ import (
 // the etcd binary the leader-loss spec starts its cluster from.
 const envEtcdBin = "WORKLEASE_TEST_ETCD_BIN"
 
-// The renewalGaps type is a lease observer that records the longest time any
-// lease went without a successful renewal, and the number of failed attempts.
+// The renewalGaps type is a lease observer that counts the failed renewal
+// attempts and records the longest time between two points at which one lease
+// was known to be healthy: its acquisition, each successful renewal, and the end
+// of the load. The time after the last renewal of a lost lease is not counted.
 type renewalGaps struct {
 	worklease.NoopObserver
 	mu      sync.Mutex
