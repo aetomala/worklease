@@ -33,7 +33,8 @@
 // timeout to fail: 5 seconds plus twice the election timeout, 7 seconds with
 // default settings. A renewal can take longer than one request timeout, because
 // it may wait for the election first; in tests with default settings it took up
-// to 11 seconds. Keep the TTL minus the renewal interval well above that.
+// to 17 seconds on a busy machine. Keep the TTL minus the renewal interval well
+// above that.
 // A TTL is rounded up to whole seconds, and the server raises a short one to a
 // minimum set by its election timeout, 2 seconds with default settings.
 //

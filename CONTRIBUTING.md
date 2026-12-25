@@ -74,10 +74,12 @@ docker run -d --name worklease-etcd -p 2379:2379 \
     -e ETCD_LISTEN_CLIENT_URLS=http://0.0.0.0:2379 \
     -e ETCD_ADVERTISE_CLIENT_URLS=http://127.0.0.1:2379 \
     quay.io/coreos/etcd:v3.7.5
-WORKLEASE_TEST_ETCD_ENDPOINTS=http://localhost:2379 go test -race ./backend/etcd/...
+WORKLEASE_TEST_ETCD_ENDPOINTS=http://localhost:2379 go test -race ./backend/etcd/... ./integration/...
 ```
 
-With `WORKLEASE_REQUIRE_ETCD` set, missing endpoints fail the suite instead of skipping its specs.
+The same variable runs both the `backend/etcd` suite and the etcd specs of the `integration/` suite. With `WORKLEASE_REQUIRE_ETCD` set, missing endpoints fail those specs instead of skipping them.
+
+One more spec in `backend/etcd` starts its own three-node cluster on local ports and kills its leader. It takes about 50 seconds and runs only when `WORKLEASE_TEST_ETCD_BIN` is also set, to the absolute path of an `etcd` binary for your platform, for example from an [etcd release](https://github.com/etcd-io/etcd/releases). CI runs it on every supported etcd version.
 
 ---
 
