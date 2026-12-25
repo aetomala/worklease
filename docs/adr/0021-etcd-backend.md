@@ -48,7 +48,7 @@ func New(client *clientv3.Client, opts ...Option) (backend.Backend, error)
 | `<prefix>state/<workID>` | The checkpoint bytes, as given. Absent when the state is nil or empty | `Checkpoint` |
 | `<prefix>updated/<workID>` | The time of the last write, in RFC 3339 format | `Acquire`, `Checkpoint`, `Renew`, `Release` |
 
-`Forget` deletes all six. `Sweep` deletes the other five once the live key is gone. Only the live key is attached to an etcd lease, so the rest outlive the holder and a successor can read what it left.
+`Forget` deletes all six. `Sweep` deletes the other five of a work ID that is due and has no live key. Only the live key is attached to an etcd lease, so the rest outlive the holder and a successor can read what it left.
 
 Separate keys turn each question the contract asks into one that etcd can answer inside a transaction: "has this holder declared an exit?" is "does the exit key exist?". A single JSON record would have to be read, decided on in the client, and written back, which opens a gap for every other operation. Separate keys also let `Renew` record its time without rewriting the checkpoint, and let `Sweep` find old work IDs without reading any checkpoint.
 
@@ -71,7 +71,7 @@ One prefix may extend another, as `worklease/billing/` extends `worklease/`, unl
 | `Forget` | the fence key matches |
 | `Sweep`, per work ID | nothing was written for the work ID since `Sweep` read it (the updated key is unchanged) |
 
-`Acquire`, `Checkpoint`, `Renew` and `Release` all write the updated key, so its revision changes whenever anything else about the work ID does. `Acquire` never writes the state key, so it cannot replace a checkpoint with an older one.
+`Acquire`, `Checkpoint`, `Renew` and `Release` all write the updated key, so each of them changes its revision. An expiry does not, because etcd deletes the live key by itself. `Acquire` never writes the state key, so it cannot replace a checkpoint with an older one.
 
 When the conditions of `Checkpoint`, `Renew` or `Release` fail, the same transaction returns the fence key, and the method answers `ErrFenced` if it does not match and `ErrLeaseExpired` otherwise.
 
@@ -98,11 +98,13 @@ The etcd client also sends a request again by itself when the server answers wit
 
 If something did, the call can return an error although its first copy took effect. In one sequence a healthy lease can also end early: a repeated `Checkpoint` or `Renew` commits after an overlapping extension did, and that extension then revokes the etcd lease that the live key is attached to again. Another holder can then acquire. Fencing still holds: the first holder's next renewal returns `ErrLeaseExpired`, or `ErrFenced` once there is a successor, and the last checkpoint is kept. This needs etcd to commit a write and still answer with a context error, and the overlapping extension to land between the two copies, so it is accepted here and not prevented.
 
+`Forget` does not recognize its own write: the second copy returns `ErrFenced`, although the first one deleted everything.
+
 Revokes run on a context limited to one second that survives cancellation of the caller's. A revoke is cleanup: its failure is not reported.
 
-### 9. The first request of a call is a read
+### 9. Extending or releasing a lease starts with a read
 
-`Checkpoint`, `Renew` and `Release` check their conditions with a read before they write. The transaction checks them again, so this read is not needed for correctness. It is there for leader changes: etcd holds a read until a leader is elected, usually within a few seconds, while a lease grant or a write sent without a leader can wait for the server's whole request timeout, 7 seconds with default settings. A holder that starts a renewal during an election would lose most of its lease window to that wait. A fenced or expired holder also learns so without writing.
+`Checkpoint`, `Renew` and `Release` check their conditions with a read before they write. The transaction checks them again, so this read is not needed for correctness. It is there for leader changes: etcd holds a read until a leader is elected, usually within a few seconds, while a lease grant or a write sent without a leader can wait for the server's whole request timeout, 7 seconds with default settings. A holder that starts a renewal during an election could lose much of a short lease window to that wait. A fenced or expired holder also learns so without writing.
 
 A request that is already in flight when the leader fails can still wait that long, and a renewal can take longer than one request timeout, because its first read may wait for the election before a later request times out. The time between a renewal and the end of the lease must be longer than that; see Consequences.
 
