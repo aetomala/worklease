@@ -9,6 +9,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+---
+
+## [v1.1.1] — 2026-12-27
+
+v1.1.1 fixes a late `Checkpoint` on PostgreSQL. It changes no exported identifier, no schema and no module requirement. `gorelease -base=v1.1.0` reports no change to the exported API. **Before you upgrade, check the permissions of the PostgreSQL role:** a role with `SELECT` on single columns only must also be able to read `xmin` (see `UPGRADING.md`).
+
 ### Fixed
 
 - `backend/postgres`: a `Checkpoint` that returned an error because the server or the network stalled can no longer replace a newer checkpoint later (#171, ADR-0022). This happened with pgx. `Checkpoint` now reads the version of the row, the system column `xmin`, and its update takes effect only if nothing was written to the lease since. If something was, it reads and decides again. There is no schema change.

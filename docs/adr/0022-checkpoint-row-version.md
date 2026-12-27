@@ -26,6 +26,7 @@ The etcd backend already refuses such a write (ADR-0021).
 ## Alternatives considered
 
 - **Compare `updated_at`.** Two writes can have the same time, and a server clock can step back.
+- **Compare `ctid`, the place of the row in the table.** Every update moves the row, and a vacuum frees the places that it left, so the row can come back to the place that was read. A late write would then match.
 - **Add a counter column.** It is a schema change, and a process on an older version would not raise the counter.
 - **Put the caller's deadline in the statement.** It compares the clocks of two machines.
 - **Remember the last write in the backend value.** It is wrong when one holder uses two backend values.
