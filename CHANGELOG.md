@@ -11,6 +11,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [v1.1.1] — 2026-12-27
+
+v1.1.1 fixes a late `Checkpoint` on PostgreSQL. It changes no exported identifier, no schema and no module requirement. `gorelease -base=v1.1.0` reports no change to the exported API. **Before you upgrade, check the permissions of the PostgreSQL role:** a role with `SELECT` on single columns only must also be able to read `xmin` (see `UPGRADING.md`).
+
+### Fixed
+
+- `backend/postgres`: a `Checkpoint` that returned an error because the server or the network stalled can no longer replace a newer checkpoint later (#171, ADR-0022). This happened with pgx. `Checkpoint` now reads the version of the row, the system column `xmin`, and its update takes effect only if nothing was written to the lease since. If something was, it reads and decides again. There is no schema change.
+
+### Changed
+
+- `backend/postgres`: `Checkpoint` takes two statements instead of one. Its role must be able to read the system column `xmin`, which `SELECT` on the table includes, and its read must reach the primary server (see `UPGRADING.md`).
+- `backend/postgres`: if PostgreSQL skips the update of a `Checkpoint` although the lease did not change, for example because of a trigger, the call returns an error that names the cause. Before, it returned `ErrLeaseExpired`.
+
+### Documentation
+
+- The README lists the permissions that the PostgreSQL role needs.
+
+### Chore
+
+- CI also runs the `backend/etcd` and `integration` suites on Go 1.27, with etcd 3.7 (#179).
+- The CI workflows have read-only access to the repository and reference every Action by commit (#179).
+
+---
+
 ## [v1.1.0] — 2026-12-26
 
 v1.1.0 adds a backend for etcd. It changes no existing exported identifier and no behavior of the PostgreSQL and in-memory backends. `gorelease -base=v1.0.1` reports no incompatible change. The `go 1.26.0` line is unchanged, but the module now requires the etcd client and gRPC; `UPGRADING.md` lists the module versions that can move in your program.

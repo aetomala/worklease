@@ -1,5 +1,15 @@
 # Upgrading worklease
 
+## v1.1.0 → v1.1.1
+
+No code or schema change is required.
+
+**PostgreSQL: check the permissions of the role.** `Checkpoint` now reads the system column `xmin`. A role with `SELECT` on the table `worklease_leases` can read it. If you granted `SELECT` on single columns only, run `GRANT SELECT (xmin) ON worklease_leases TO <role>` or grant `SELECT` on the table before the upgrade; otherwise every `Checkpoint` fails with "permission denied".
+
+**PostgreSQL: all statements must reach the primary server.** `ReadCheckpoint` already needed this, and `Checkpoint` now needs it too. A proxy that sends reads to a replica can make both fail.
+
+Processes on v1.1.0 and v1.1.1 can share the table. The fix protects the writes of v1.1.1 processes; an older process that uses pgx can still replace its own newer checkpoint until it is upgraded ([#171](https://github.com/aetomala/worklease/issues/171)).
+
 ## v1.0.1 → v1.1.0
 
 No code or schema change is required. v1.1.0 adds `backend/etcd` and changes no existing exported identifier. The `go 1.26.0` line is unchanged.
