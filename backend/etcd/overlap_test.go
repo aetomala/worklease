@@ -154,6 +154,30 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			})
 		})
 
+		Context("when Checkpoint runs inside Checkpoint", func() {
+			It("stores the state of the call that commits last", func() {
+				rec := acquire(workID, "a", ttl)
+				f.beforeWrite = func() { succeed(b.Checkpoint(ctx, rec, []byte("inner"), ttl)) }
+				succeed(b.Checkpoint(ctx, rec, []byte("outer"), ttl))
+				Expect(readCheckpoint(rec).State).To(Equal([]byte("outer")))
+				expectHeld(workID)
+			})
+		})
+
+		Context("when Forget runs inside another call", func() {
+			It("makes Checkpoint return ErrFenced", func() {
+				rec := acquire(workID, "a", ttl)
+				f.beforeWrite = func() { succeed(b.Forget(ctx, rec)) }
+				Expect(b.Checkpoint(ctx, rec, []byte("s"), ttl)).To(MatchError(backend.ErrFenced))
+			})
+
+			It("makes Renew return ErrFenced", func() {
+				rec := acquire(workID, "a", ttl)
+				f.beforeWrite = func() { succeed(b.Forget(ctx, rec)) }
+				Expect(b.Renew(ctx, rec, ttl)).To(MatchError(backend.ErrFenced))
+			})
+		})
+
 		Context("when a write arrives after its call returned", func() {
 			// The holdWrite function runs call with a short deadline and keeps its
 			// write from the server. It returns the function that delivers it.
@@ -199,6 +223,13 @@ var _ = Describe("Backend (etcd) with faults", func() {
 				deliver := holdWrite(func(ctx context.Context) error { return b.Checkpoint(ctx, rec, []byte("late"), ttl) })
 				Expect(deliver()).To(BeTrue())
 				Expect(readCheckpoint(rec).State).To(Equal([]byte("late")))
+			})
+
+			It("Renew takes effect when nothing was written since", func() {
+				rec := acquire(workID, "a", ttl)
+				deliver := holdWrite(func(ctx context.Context) error { return b.Renew(ctx, rec, ttl) })
+				Expect(deliver()).To(BeTrue())
+				Expect(attachedTo()).To(Equal(f.granted[1]))
 			})
 		})
 
@@ -736,14 +767,16 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			expectRenewalID(0)
 			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
 			expectRenewalID(0)
-			succeed(b.Renew(ctx, rec, ttl))
-			expectRenewalID(2)
 			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
-			expectRenewalID(2)
+			expectRenewalID(0)
+			succeed(b.Renew(ctx, rec, ttl))
+			expectRenewalID(3)
+			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
+			expectRenewalID(3)
 			_, err := client.Delete(ctx, prefix+"live/"+workID)
 			succeed(err)
 			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
-			expectRenewalID(4)
+			expectRenewalID(5)
 		})
 
 		It("uses worklease/ when no prefix is given", func() {

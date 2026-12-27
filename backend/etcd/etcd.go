@@ -452,9 +452,10 @@ func (b *etcdBackend) Checkpoint(ctx context.Context, record backend.LeaseRecord
 // Renew extends the lease by ttl. Returns ErrFenced if the record no longer
 // matches the stored lease, and ErrLeaseExpired if the lease has expired or was
 // released. If another renewal is written between the read and the write, Renew
-// reads and decides again; an overlapping Checkpoint does not cause that. An
-// error from the client does not mean that nothing was written: the write can
-// still arrive, and it then commits only if no other renewal was written since.
+// reads and decides again; an overlapping Checkpoint causes that only if it
+// revived a lapsed lease. An error from the client does not mean that nothing was
+// written: the write can still arrive, and it then commits only if no other
+// renewal was written since.
 func (b *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, ttl time.Duration) error {
 	const op = "Renew"
 
