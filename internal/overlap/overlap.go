@@ -58,6 +58,25 @@ func RunSuite(newBackend func() backend.Backend) func() {
 			Expect(err).To(MatchError(backend.ErrLeaseHeld))
 		})
 
+		It("stores the last state of one of them when two Checkpoint calls run together", func() {
+			rec := acquire("w", "a")
+			series := func(name string) func() error {
+				i := 0
+				return repeat(extensions, func() error {
+					i++
+					return b.Checkpoint(ctx, rec, fmt.Appendf(nil, "%s%d", name, i), ttl)
+				})
+			}
+			xErr, yErr := together(series("x"), series("y"))
+			Expect(xErr).NotTo(HaveOccurred())
+			Expect(yErr).NotTo(HaveOccurred())
+
+			Expect(b.Release(ctx, rec, backend.ExitFinished)).To(Succeed())
+			got, err := b.ReadCheckpoint(ctx, acquire("w", "b"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(got.State)).To(Or(Equal("x200"), Equal("y200")))
+		})
+
 		It("leaves the lease free when Renew and Release run together", func() {
 			for i := range workIDs {
 				workID := fmt.Sprintf("w%d", i)

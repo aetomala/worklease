@@ -311,7 +311,7 @@ Match sentinels with `errors.Is`. The text of an error message is not part of th
 
 ## Upgrading
 
-[`UPGRADING.md`](UPGRADING.md) has the steps for each version, including the schema migrations that v0.5.0 and v0.6.0 required. From v0.8.0 to v1.1.0 there is no schema change. Since v1.0.0 the module requires Go 1.26 or later.
+[`UPGRADING.md`](UPGRADING.md) has the steps for each version, including the schema migrations that v0.5.0 and v0.6.0 required. From v0.8.0 to v1.1.1 there is no schema change. Since v1.0.0 the module requires Go 1.26 or later.
 
 ---
 
@@ -537,13 +537,15 @@ CREATE INDEX IF NOT EXISTS idx_worklease_leases_updated_at
     ON worklease_leases (updated_at);
 ```
 
-The atomic checkpoint operation is a single `UPDATE ... WHERE fencing_token = $n`. Zero rows updated means the token is stale (`ErrFenced`) or that this holder already declared an exit with `Release` (`ErrLeaseExpired`); a follow-up query tells them apart. There is no Lua script, no optimistic retry loop, no distributed clock dependency. The `checkpoint` column is NULL until state is written, and again after a `Checkpoint` of a nil or empty state; `ReadCheckpoint` returns a nil `State` for it.
+`Checkpoint` takes two statements. It first reads the version of the row, which PostgreSQL keeps in the system column `xmin`. Then a single `UPDATE ... WHERE fencing_token = $n` that also names this version stores the state and extends the lease. The read finds no row if the token is stale (`ErrFenced`), and it shows whether this holder already declared an exit with `Release` (`ErrLeaseExpired`). If another call wrote to the lease between the two statements, `Checkpoint` reads and decides again. There is no Lua script and no distributed clock dependency. The `checkpoint` column is NULL until state is written, and again after a `Checkpoint` of a nil or empty state; `ReadCheckpoint` returns a nil `State` for it.
 
 The backend requires the READ COMMITTED isolation level, the PostgreSQL default. Under REPEATABLE READ or SERIALIZABLE, a contended `Acquire` fails with a serialization error (SQLSTATE 40001) instead of returning `ErrLeaseHeld`. If your database or role defaults to another level, pin it for the role worklease connects as: `ALTER ROLE worklease_role SET default_transaction_isolation = 'read committed';`. The schema drops the deprecated `clean_handoff` column as of v0.7; existing databases drop it with the step in `UPGRADING.md`. A statement cancelled or timed out by its context returns an error that wraps both the driver error and `ctx.Err()` (#113); the `Backend` contract requires custom backends to match `ctx.Err()` the same way.
 
 The backend is tested on PostgreSQL 16 with `github.com/lib/pq` and with pgx v5 (`github.com/jackc/pgx/v5/stdlib`): CI runs the backend and integration suites on both drivers. When a statement is cancelled mid-flight, the returned error matches the context error with `errors.Is` on both; lib/pq's error also carries SQLSTATE 57014, while pgx returns its own error without one.
 
-**Known issue with pgx ([#171](https://github.com/aetomala/worklease/issues/171)).** If the server or the network stalls, a `Checkpoint` that returned a deadline error can still take effect later and replace a newer checkpoint that was stored in the meantime. The next holder then starts from the older one. Fencing does not prevent it, because both writes come from the same holder. It did not happen with `github.com/lib/pq` in the same tests: there the call does not return while the server or the network is stalled.
+If the server or the network stalls, a `Checkpoint` that returned an error can still take effect later, but only if nothing else was written to the lease since it read the row. It cannot replace a newer checkpoint ([ADR-0022](docs/adr/0022-checkpoint-row-version.md)). In v1.0.0 to v1.1.0 it could, with pgx ([#171](https://github.com/aetomala/worklease/issues/171)).
+
+Every statement must reach the primary server: `Checkpoint` and `ReadCheckpoint` can fail when a proxy sends their reads to a replica that is behind. The role that worklease connects as needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table `worklease_leases` and `USAGE` on the sequence `worklease_fencing_seq`. `SELECT` on the ordinary columns alone is not enough: `Checkpoint` also reads the system column `xmin`. `SELECT` on the table includes it.
 
 ### etcd
 

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -553,6 +555,44 @@ var _ = Describe("Backend (postgres)", func() {
 		Expect(acquiredAt.Equal(updatedAt)).To(BeTrue(), "acquired_at %v, updated_at %v", acquiredAt, updatedAt)
 	})
 
+	It("every method works for a role with only the documented permissions", func() {
+		role := fmt.Sprintf("worklease_limited_%d", os.Getpid())
+		_, err := db.ExecContext(ctx, strings.ReplaceAll(`
+CREATE ROLE worklease_limited;
+GRANT SELECT, INSERT, UPDATE, DELETE ON worklease_leases TO worklease_limited;
+GRANT USAGE ON SEQUENCE worklease_fencing_seq TO worklease_limited;
+GRANT worklease_limited TO current_user`, "worklease_limited", role))
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			_, err := db.Exec("DROP OWNED BY " + role + "; DROP ROLE " + role)
+			Expect(err).NotTo(HaveOccurred())
+		})
+		limited, err := sql.Open(postgresDriver(), os.Getenv("WORKLEASE_TEST_POSTGRES_DSN"))
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(limited.Close)
+		limited.SetMaxOpenConns(1)
+		_, err = limited.ExecContext(ctx, "SET ROLE "+role)
+		Expect(err).NotTo(HaveOccurred())
+		lb, err := wlpostgres.New(limited)
+		Expect(err).NotTo(HaveOccurred())
+
+		rec, err := lb.Acquire(ctx, "limited", "a", time.Minute)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lb.Checkpoint(ctx, rec, []byte("s"), time.Minute)).To(Succeed())
+		Expect(lb.Renew(ctx, rec, time.Minute)).To(Succeed())
+		_, err = lb.ReadCheckpoint(ctx, rec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lb.Release(ctx, rec, backend.ExitFinished)).To(Succeed())
+		Expect(lb.Release(ctx, rec, backend.ExitFinished)).To(MatchError(backend.ErrLeaseExpired))
+		Expect(lb.Forget(ctx, rec)).To(Succeed())
+		_, err = lb.Sweep(ctx, backend.SweepOptions{Retention: time.Hour})
+		Expect(err).NotTo(HaveOccurred())
+
+		var user string
+		Expect(limited.QueryRowContext(ctx, "SELECT current_user").Scan(&user)).To(Succeed())
+		Expect(user).To(Equal(role))
+	})
+
 	Context("when a statement is cancelled mid-flight (#113)", func() {
 		// holdLock runs query on a second connection inside an open transaction,
 		// so a backend statement on the locked row or table blocks inside
@@ -649,6 +689,17 @@ var _ = Describe("Backend (postgres)", func() {
 			lockRow("mid-3")
 			err := b.Checkpoint(cancelled(), rec, []byte("state"), 30*time.Second)
 			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "%v", err)
+		})
+
+		It("Checkpoint: cancellation while its read waits → errors.Is context.Canceled", func() {
+			rec := heldLease("mid-3r")
+			holdLock("LOCK TABLE worklease_leases IN ACCESS EXCLUSIVE MODE")
+			start := time.Now()
+			err := b.Checkpoint(cancelled(), rec, []byte("state"), 30*time.Second)
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "%v", err)
+			// The lock ends with ctx after 10s. A read that ignored the cancellation
+			// would succeed then, and only the write would report it.
+			Expect(time.Since(start)).To(BeNumerically("<", 5*time.Second))
 		})
 
 		It("Renew: cancellation → errors.Is context.Canceled", func() {
