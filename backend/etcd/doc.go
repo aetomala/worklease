@@ -1,7 +1,11 @@
 // Package etcd implements the worklease Backend on etcd.
 //
 // The caller creates the client, passes it to New and closes it. TLS,
-// authentication, timeouts and keepalive are set on the client. Traces and RPC
+// authentication, timeouts and keepalive are set on the client. etcd starts
+// without TLS and without authentication. In production, turn both on in the
+// cluster first, and then set them on the client: a user name and password alone
+// protect nothing while the cluster has authentication off. The user needs read
+// and write permission on the prefix and no other. Traces and RPC
 // metrics attach to it through gRPC interceptors. Add them with
 // grpc.WithChainUnaryInterceptor in the client's DialOptions:
 // grpc.WithUnaryInterceptor replaces the interceptor the etcd client uses to

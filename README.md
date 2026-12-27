@@ -75,7 +75,7 @@ previous exit: none, saved state: ""
 previous exit: finished, saved state: "step 1 done"
 ```
 
-For production, replace `memory.New()` with `postgres.New(db)` (see [Backends](#backends)). [Usage](#usage) shows the same lifecycle step by step, and [Higher-level packages](#higher-level-packages) covers `leader` and `pool`.
+For production, replace `memory.New()` with `postgres.New(db)` or `etcd.New(client)` (see [Backends](#backends)). [Usage](#usage) shows the same lifecycle step by step, and [Higher-level packages](#higher-level-packages) covers `leader` and `pool`.
 
 ---
 
@@ -93,7 +93,7 @@ Every Go distributed locking library (`distlock`, `pglock`, `dynamodb-lock-go`, 
 
 `worklease` is designed for a specific shape of work: stateful, multi-step operations where restarting from scratch is expensive or incorrect, and where adopting a full workflow engine is not the right trade-off.
 
-It is a good fit if you are running Go workers with PostgreSQL already in the stack, doing long-running jobs with meaningful intermediate state, and need correct handoff semantics without restructuring your application.
+It is a good fit if you are running Go workers with PostgreSQL or etcd already in the stack, doing long-running jobs with meaningful intermediate state, and need correct handoff semantics without restructuring your application.
 
 It is not the right fit if your jobs are small enough to restart cheaply — a job queue (River, Asynq, `FOR UPDATE SKIP LOCKED`) is simpler and sufficient. If your work is complex enough to need replay semantics and activity scheduling, Temporal is the right tool.
 
@@ -122,6 +122,8 @@ These are intentional scope boundaries, not gaps.
 **External side effects are not fenced.** `ErrFenced` stops stale checkpoint writes to the lease store. It does not stop a zombie worker from calling Stripe, sending an email, or writing to S3 before it discovers it has been superseded. Callers must make every external mutation idempotent, use an outbox pattern, or enforce idempotency keys at downstream systems. This is an inherent property of any coordination primitive — the library fences what it owns.
 
 **The window between checkpoints is at-least-once.** If Worker A executes a step and crashes before checkpointing, Worker B will re-execute that step from the previous checkpoint. `worklease` provides a resumable progress marker, not exactly-once step execution.
+
+**Checkpoints are not encrypted.** The backend stores the bytes as you pass them, and anyone who can read the table or the keys can read them. Keep secrets out of a checkpoint, or encrypt them before you call `Checkpoint`.
 
 **Recovery logic is yours.** The library delivers the checkpoint bytes and how the previous holder exited (`PrevExit`). What those bytes mean, how to validate partial state, and how to reconcile external effects that happened before a crash are application concerns.
 
@@ -309,7 +311,7 @@ Match sentinels with `errors.Is`. The text of an error message is not part of th
 
 ## Upgrading
 
-[`UPGRADING.md`](UPGRADING.md) has the steps for each version, including the schema migrations that v0.5.0 and v0.6.0 required. From v0.8.0 to v1.0.0 there is no schema change, and the module requires Go 1.26.
+[`UPGRADING.md`](UPGRADING.md) has the steps for each version, including the schema migrations that v0.5.0 and v0.6.0 required. From v0.8.0 to v1.1.0 there is no schema change. Since v1.0.0 the module requires Go 1.26 or later.
 
 ---
 
@@ -541,6 +543,8 @@ The backend requires the READ COMMITTED isolation level, the PostgreSQL default.
 
 The backend is tested on PostgreSQL 16 with `github.com/lib/pq` and with pgx v5 (`github.com/jackc/pgx/v5/stdlib`): CI runs the backend and integration suites on both drivers. When a statement is cancelled mid-flight, the returned error matches the context error with `errors.Is` on both; lib/pq's error also carries SQLSTATE 57014, while pgx returns its own error without one.
 
+**Known issue with pgx ([#171](https://github.com/aetomala/worklease/issues/171)).** If the server or the network stalls, a `Checkpoint` that returned a deadline error can still take effect later and replace a newer checkpoint that was stored in the meantime. The next holder then starts from the older one. Fencing does not prevent it, because both writes come from the same holder. It did not happen with `github.com/lib/pq` in the same tests: there the call does not return while the server or the network is stalled.
+
 ### etcd
 
 ```go
@@ -569,6 +573,7 @@ There is no schema to apply. The backend stores each work ID under a key prefix,
 
 Before you run it in production:
 
+- **Secure the cluster.** etcd starts without TLS and without authentication, and then anyone who can reach it can take over leases and read or change checkpoints. On the cluster, serve clients only over [TLS](https://etcd.io/docs/v3.7/op-guide/security/), turn on [authentication](https://etcd.io/docs/v3.7/op-guide/authentication/rbac/), and give the worklease user a role with read and write permission on your prefix. The backend needs no other permission. Then set `TLS`, `Username` and `Password` in `clientv3.Config`. A user name and password on the client are not enough: while authentication is off, the client connects with any of them, and etcd also serves requests that have none.
 - **Choose a TTL that survives a leader change.** A request in flight when the etcd leader fails can take etcd's request timeout to fail, 7 seconds with default settings. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. Keep the TTL minus the renewal interval well above that, unless you limit each request as described in [Short TTLs](#short-ttls). With the default interval, half the TTL, the 60-second TTL above leaves 30 seconds; a 30-second TTL leaves only 15.
 - **Turn on client keepalive,** as in the example. Without it the client does not notice a node that stops answering while its connections stay open, such as a paused machine. It keeps sending that node its share of the requests, and a renewal takes several requests, so renewals get stuck until the lease is lost. In tests on a three-node cluster with one frozen node and a TTL of 60 seconds, every holder lost its lease without keepalive and none did with it. The two values in the example drop such a connection after about 13 seconds. gRPC raises a `DialKeepAliveTime` below 10 seconds to 10.
 - **Expect a minimum TTL.** The backend rounds a TTL up to whole seconds, and etcd raises a short one to a minimum set by its election timeout, 2 seconds by default. After a crash, a successor may wait that long even if you asked for less.
@@ -661,6 +666,7 @@ From v1.0.0 worklease follows semantic versioning, and [ADR-0020](docs/adr/0020-
 - Match sentinels with `errors.Is`. Error message text is not promised.
 - A default marked tunable in ADR-0020 may change in a minor release when the CHANGELOG lists it; set a value explicitly if you depend on it.
 - A minor release may add tables, nullable columns, and indexes to the PostgreSQL schema, never drop or rename a column. Applying and migrating the schema stays your job.
+- Every v1 release reads the etcd keys that an earlier v1 release wrote ([ADR-0021](docs/adr/0021-etcd-backend.md)).
 - The supported Go versions are the two latest releases, and the `go` directive is raised only in a minor release.
 - An identifier is deprecated for at least one minor release before a major release removes it.
 - Nothing under `internal/` is promised, and `backend/conformance` tightens the backend contract only in a major release.

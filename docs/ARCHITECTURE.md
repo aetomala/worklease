@@ -93,7 +93,7 @@ With `worklease`:
 restarting from scratch is expensive or incorrect, and where the team is not willing to adopt
 a full workflow engine.
 
-- Go workers with PostgreSQL already in the stack
+- Go workers with PostgreSQL or etcd already in the stack
 - Multi-step jobs with meaningful intermediate state (provider onboarding, async lifecycle
   management, batch processing with partial results)
 - Teams who have outgrown "just use a lock" but do not want to rewrite their workers as
@@ -1551,9 +1551,11 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 
 **R12 — PostgreSQL isolation level.** Every backend statement runs at the session's `default_transaction_isolation`. The backend requires READ COMMITTED, the PostgreSQL default (#89). Under REPEATABLE READ or SERIALIZABLE, a contended `Acquire`, and racing `Renew` or `Release` calls, fail with SQLSTATE 40001 instead of returning `ErrLeaseHeld` or succeeding, so `WithWaitForLease` stops waiting and `pool` backs off as if on failure. Fencing is unaffected: a serialization failure never reports success. The backend does not check the level; pin it per role (see the `backend/postgres` package documentation).
 
-**R13 — An etcd leader change can use up a short lease window.** A request in flight when the leader fails can take the server's request timeout to fail: 5 seconds plus twice the election timeout, 7 seconds by default. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. If the TTL minus the renewal interval is not longer than that, the holder's window can close before a renewal succeeds. Fencing is unaffected. Choose a TTL that leaves room for a retry; the README gives an example.
+**R13 — An etcd leader change can use up a short lease window.** A request in flight when the leader fails can take the server's request timeout to fail: 5 seconds plus twice the election timeout, 7 seconds by default. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. If the TTL minus the renewal interval is not longer than that, and the client does not limit each request, the holder's window can close before a renewal succeeds. Fencing is unaffected. Choose a TTL that leaves room for a retry; the README gives an example.
 
 **R14 — An etcd node that stops answering can cost every lease.** The etcd client sends requests to the cluster's nodes in turn. If a node freezes while its connections stay open, a client without keepalive does not notice and keeps using it. A renewal takes several requests, so renewals get stuck until the holder's window closes. A longer TTL only delays this. Fencing is unaffected. Set `DialKeepAliveTime` and `DialKeepAliveTimeout` on the client, as the README example does; the caller owns the client, so the backend cannot do it. Keepalive needs about 13 seconds to drop such a node, so a TTL below 30 seconds also needs the limit per request that the README shows.
+
+**R15 — On PostgreSQL with pgx, a late `Checkpoint` can replace a newer one.** Open (#171). When the server process or the network stalls after the statement was sent, pgx gives up the connection at the deadline and `Checkpoint` returns an error, but the server can still run the statement when it continues. The statement matches on the holder, the fencing token and an undeclared exit, not on whether a newer checkpoint was stored. In tests that forced such a stall it replaced the newer checkpoint in 10 of 10 runs with pgx v5.11.0 and in none with lib/pq. Fencing is unaffected: both writes come from the current holder. The etcd backend refuses such a write (ADR-0021).
 
 ---
 

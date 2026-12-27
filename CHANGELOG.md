@@ -11,7 +11,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
-- `backend/etcd`: a production backend for etcd, created with `etcd.New(client, opts...)` and `etcd.WithPrefix` (#166, ADR-0021). It passes the same conformance and integration suites as the PostgreSQL backend. The README lists what to check before production use: the TTL, client keepalive, a limit per request for short TTLs, the checkpoint size, compaction and snapshot restores. The module's `go.mod` now requires `go.etcd.io/etcd/client/v3` v3.7.5, which brings gRPC and protobuf; a program that does not import `backend/etcd` does not compile them.
+- `backend/etcd`: a production backend for etcd, created with `etcd.New(client, opts...)` and `etcd.WithPrefix` (#166, ADR-0021). It passes the same conformance and integration suites as the PostgreSQL backend. The README lists what to check before production use: access to the cluster, the TTL, client keepalive, a limit per request for short TTLs, the checkpoint size, compaction and snapshot restores. The module's `go.mod` now requires `go.etcd.io/etcd/client/v3` v3.7.5, which brings gRPC and protobuf; a program that does not import `backend/etcd` does not compile them, but its versions of these modules can move (see `UPGRADING.md`).
 
 ### Changed
 
@@ -22,6 +22,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Documentation
 
 - ADR-0021 records the design of the etcd backend. ADR-0006 is amended: a backend that has to read before it writes may decide again when it loses a race, within one attempt. ADR-0015 is amended: specs for overlapping calls are kept outside the conformance suite.
+- The README says how to secure an etcd cluster and that checkpoints are not encrypted.
+- The README, `UPGRADING.md` and `docs/ARCHITECTURE.md` name an open problem on PostgreSQL with pgx: a `Checkpoint` that timed out can replace a newer one (#171). The comments on `Lease.Checkpoint` and `backend.Backend` say that a context or storage error does not mean that nothing was written.
 - `CONTRIBUTING.md` shows how to run the integration suite and the leader-loss spec on etcd.
 
 ---
