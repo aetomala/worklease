@@ -551,8 +551,10 @@ import (
 )
 
 client, _ := clientv3.New(clientv3.Config{
-    Endpoints:   []string{"localhost:2379"},
-    DialTimeout: 5 * time.Second,
+    Endpoints:            []string{"localhost:2379"},
+    DialTimeout:          5 * time.Second,
+    DialKeepAliveTime:    10 * time.Second,
+    DialKeepAliveTimeout: 3 * time.Second,
 })
 defer client.Close() // the backend never closes the client
 backend, _ := etcd.New(client, etcd.WithPrefix("worklease/billing/"))
@@ -567,15 +569,43 @@ There is no schema to apply. The backend stores each work ID under a key prefix,
 
 Before you run it in production:
 
-- **Choose a TTL that survives a leader change.** A request in flight when the etcd leader fails can take etcd's request timeout to fail, 7 seconds with default settings. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. Keep the TTL minus the renewal interval well above that. With the default interval, half the TTL, the 60-second TTL above leaves 30 seconds; a 30-second TTL leaves only 15.
+- **Choose a TTL that survives a leader change.** A request in flight when the etcd leader fails can take etcd's request timeout to fail, 7 seconds with default settings. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. Keep the TTL minus the renewal interval well above that, unless you limit each request as described in [Short TTLs](#short-ttls). With the default interval, half the TTL, the 60-second TTL above leaves 30 seconds; a 30-second TTL leaves only 15.
+- **Turn on client keepalive,** as in the example. Without it the client does not notice a node that stops answering while its connections stay open, such as a paused machine. It keeps sending that node its share of the requests, and a renewal takes several requests, so renewals get stuck until the lease is lost. In tests on a three-node cluster with one frozen node and a TTL of 60 seconds, every holder lost its lease without keepalive and none did with it. The two values in the example drop such a connection after about 13 seconds. gRPC raises a `DialKeepAliveTime` below 10 seconds to 10.
 - **Expect a minimum TTL.** The backend rounds a TTL up to whole seconds, and etcd raises a short one to a minimum set by its election timeout, 2 seconds by default. After a crash, a successor may wait that long even if you asked for less.
 - **Keep checkpoints small.** With default settings etcd rejects a request over about 1.5 MiB, so a larger state fails with etcd's own error. Store large state elsewhere and checkpoint a reference to it.
-- **Give calls a deadline.** While the cluster has no leader, a call without one can keep trying for minutes.
+- **Give calls a deadline.** While the cluster has no leader, a call without one can keep trying for minutes. A write that was sent before the deadline can still arrive after it. A late `Checkpoint` takes effect only if nothing else was written for the work ID in the meantime, so it cannot replace a newer one.
 - **Turn on automatic compaction** in etcd. Every checkpoint and renewal adds history, and a cluster that never compacts eventually refuses writes.
 - **Add client interceptors with `grpc.WithChainUnaryInterceptor`.** `grpc.WithUnaryInterceptor` in the client's `DialOptions` replaces the interceptor the etcd client uses to retry requests and to refresh authentication tokens.
 - **Restore snapshots with `--bump-revision` and `--mark-compacted`.** A plain restore moves etcd's revision back, and fencing tokens that were already issued can be issued again.
 
 The backend supports the etcd minor releases that the etcd project supports; CI runs the backend and integration suites on 3.5, 3.6 and 3.7. [ADR-0021](docs/adr/0021-etcd-backend.md) describes the design.
+
+#### Short TTLs
+
+A TTL below 30 seconds needs one more client setting. Keepalive takes about 13 seconds to drop a node that stops answering, and `StartRenewal` gives a renewal the whole lease window, so a stuck request can use it up. End each request after a limit and send it again; the client usually sends it to another node:
+
+```go
+func limitRequests(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+    for {
+        attempt, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+        err := invoke(attempt, method, req, reply, conn, opts...)
+        late := attempt.Err() != nil && ctx.Err() == nil
+        cancel()
+        if err == nil || !late {
+            return err
+        }
+    }
+}
+
+// In clientv3.Config:
+DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(limitRequests)},
+```
+
+With this limit, the keepalive values above, a TTL of 10 seconds and a renewal every 3 seconds, no lease was lost in tests on fast storage (0.1 to 0.3 ms to flush a write to disk) that killed, froze or cut off one of three nodes. The longest gap between two renewals was just under 8 seconds. At 4 ms, one of 64 leases was lost in one of eight such tests. On slow storage (20 ms) the same settings lost most leases even without a failed node, and the limit usually made it worse, because slow writes were ended and sent again. etcd flushes a write to disk before it confirms it, so measure your own cluster first, and use a longer TTL if normal requests come near the limit.
+
+- **The limit applies to every request of that client.** A request that always takes longer never succeeds, so set the limit well above your slowest normal request.
+- **A call without a deadline repeats until its context ends.** There is no other limit on the number of repeats.
+- **`Forget` and `Sweep` do not recognize a repeated delete.** `Forget` can return `ErrFenced` although it deleted the work ID, and `Sweep` can report fewer work IDs than it deleted.
 
 ### In-memory (testing)
 

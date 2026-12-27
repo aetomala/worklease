@@ -8,14 +8,23 @@
 // retry requests and to refresh authentication tokens.
 //
 //	client, err := clientv3.New(clientv3.Config{
-//		Endpoints:   []string{"localhost:2379"},
-//		DialTimeout: 5 * time.Second,
+//		Endpoints:            []string{"localhost:2379"},
+//		DialTimeout:          5 * time.Second,
+//		DialKeepAliveTime:    10 * time.Second,
+//		DialKeepAliveTimeout: 3 * time.Second,
 //	})
 //	if err != nil {
 //		return err
 //	}
 //	defer client.Close()
 //	b, err := etcd.New(client, etcd.WithPrefix("worklease/billing/"))
+//
+// Set both keepalive values. Without them the client does not notice a node that
+// stops answering while its connections stay open, such as a paused machine. It
+// keeps sending that node its share of the requests, and renewals get stuck
+// until the lease is lost. The values above drop such a connection after about
+// 13 seconds. A TTL below 30 seconds also needs fast storage and a limit per
+// request; the module's README has an example.
 //
 // # Keys
 //
@@ -34,7 +43,7 @@
 // default settings. A renewal can take longer than one request timeout, because
 // it may wait for the election first; in tests with default settings it took up
 // to 17 seconds on a busy machine. Keep the TTL minus the renewal interval well
-// above that.
+// above that, unless the client limits each request.
 // A TTL is rounded up to whole seconds, and the server raises a short one to a
 // minimum set by its election timeout, 2 seconds with default settings.
 //
@@ -42,7 +51,9 @@
 //
 // The server's request limit bounds the size of a checkpoint. With default
 // settings that is just under 1.5 MiB. While the cluster has no leader, a call
-// without a deadline can keep trying for minutes.
+// without a deadline can keep trying for minutes. A write that was sent before
+// the deadline can still arrive after it. A late Checkpoint takes effect only if
+// nothing else was written for the work ID in the meantime.
 //
 // # Operating the cluster
 //
