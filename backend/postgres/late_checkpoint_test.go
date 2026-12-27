@@ -183,6 +183,17 @@ var _ = Describe("a Checkpoint whose write is late, repeated or overtaken (#171)
 			expectHeld()
 		})
 
+		It("succeeds on the third pass when two other calls came first", func() {
+			renew := func() { Expect(other.Renew(ctx, rec, time.Minute)).To(Succeed()) }
+			Expect(checkpoint(func() {
+				renew()
+				faults.before = renew
+			})).To(Succeed())
+			Expect(faults.count()).To(Equal(3))
+			Expect(stored()).To(Equal("outer"))
+			expectHeld()
+		})
+
 		It("returns ErrLeaseExpired after a Release and leaves the state", func() {
 			Expect(checkpoint(func() {
 				Expect(other.Release(ctx, rec, backend.ExitFinished)).To(Succeed())
@@ -229,7 +240,7 @@ var _ = Describe("a Checkpoint whose write is late, repeated or overtaken (#171)
 
 	It("returns an error instead of trying forever when the database refuses the update", func() {
 		_, err := db.ExecContext(ctx, `
-CREATE FUNCTION worklease_skip_update() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+CREATE OR REPLACE FUNCTION worklease_skip_update() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
 CREATE TRIGGER worklease_skip_update BEFORE UPDATE ON worklease_leases
 FOR EACH ROW EXECUTE FUNCTION worklease_skip_update()`)
 		Expect(err).NotTo(HaveOccurred())

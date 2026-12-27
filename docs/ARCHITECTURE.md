@@ -662,8 +662,8 @@ WHERE work_id       = $3
 
 `xmin` is a system column of PostgreSQL: the ID of the transaction that last wrote the row. Every
 statement of the backend runs in its own transaction, so every write to a lease changes it. Zero
-rows updated means that another call wrote to the lease after the read, and `Checkpoint` reads and
-decides again. A write that arrives after its call has returned, because the server or the network
+rows updated normally means that another call wrote to the lease after the read, so `Checkpoint`
+reads and decides again. A write that arrives after its call has returned, because the server or the network
 stalled, therefore cannot replace a newer checkpoint. If the next read returns the version that the
 update had named, repeating at once would not help: a trigger or a row security policy skipped the
 update, or the read came from a replica that is behind. `Checkpoint` then returns an error.

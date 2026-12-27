@@ -47,6 +47,6 @@ The etcd backend already refuses such a write (ADR-0021).
 **Limits**
 
 - A late `Checkpoint` still takes effect if nothing was written to the lease since its read. An error therefore does not mean that nothing was written.
-- When a connection is lost, a driver can make `database/sql` send a statement again although the first copy took effect. The second copy then changes nothing, and `Checkpoint` reads and writes again. If a `Release` came in between, `Checkpoint` returns `ErrLeaseExpired`, but the first copy's state is stored and the next holder reads it.
+- When a connection is lost, a driver can make `database/sql` send a statement again although the first copy took effect. The second copy then changes nothing, and `Checkpoint` reads and writes again. If a `Release` came in between, `Checkpoint` returns `ErrLeaseExpired`, or `ErrFenced` if the next holder has already acquired the lease, but the first copy's state is stored and the next holder reads it.
 - When one holder runs two `Checkpoint` calls at the same time, the last to commit is stored.
 - Transaction IDs are reused after about four billion transactions. A late write could match a reused value only if that many ran between its read and its arrival.
