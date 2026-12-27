@@ -1698,7 +1698,7 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 - Refuse delayed and repeated writes in the etcd backend, and document client keepalive and short TTLs (#172)
 - Document how to secure an etcd cluster, and the open problem with a late `Checkpoint` on PostgreSQL with pgx (#171)
 
-### v1.1.1 — In development
+### v1.1.1 — Released (v1.1.1, 2026-12-27)
 
 - Stop a late `Checkpoint` from replacing a newer one on PostgreSQL (#171, ADR-0022)
 - Test the etcd backend on Go 1.27 in CI, and pin the workflows' Actions and permissions (#179)
@@ -1748,4 +1748,4 @@ ADR-0012, ADR-0013, and ADR-0016. v0.7 adds dated amendments to ADR-0002, ADR-00
 
 ---
 
-*Last updated: December 2026 — v1.1 (v1.1.0)*
+*Last updated: December 2026 — v1.1 (v1.1.1)*
