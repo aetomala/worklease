@@ -119,7 +119,9 @@ type Backend interface {
 	// exit with Release, Checkpoint returns ErrLeaseExpired without writing. A
 	// lease that lapsed with no declared exit and no successor can still be
 	// revived by Checkpoint. A nil or empty state clears the stored state:
-	// ReadCheckpoint then returns a nil State.
+	// ReadCheckpoint then returns a nil State. A context or storage error does not
+	// mean that nothing was written: the write may have taken effect, or may still
+	// take effect after Checkpoint has returned.
 	Checkpoint(ctx context.Context, record LeaseRecord, state []byte, ttl time.Duration) error
 
 	// Renew extends the lease expiration time. Returns ErrFenced if the record's
@@ -128,8 +130,8 @@ type Backend interface {
 	Renew(ctx context.Context, record LeaseRecord, ttl time.Duration) error
 
 	// Release records mode as the holder's declared exit and expires the lease
-	// immediately by setting expires_at to a value strictly less than NOW(), so
-	// a successor can acquire without waiting for the TTL. Mode must be
+	// immediately, so a successor can acquire without waiting for the TTL. A
+	// backend that stores an expiry time sets it strictly before now. Mode must be
 	// ExitFinished, ExitAbandoned, or ExitRetired; any other value returns
 	// ErrInvalidExitMode before any other check and without side effects.
 	// Returns ErrFenced if WorkID, HolderID, or FencingToken does not match the

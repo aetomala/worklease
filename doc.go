@@ -35,11 +35,13 @@
 //
 // # Backends
 //
-// Two backends are included:
+// Three backends are included:
 //
 //   - [github.com/aetomala/worklease/backend/postgres] — PostgreSQL-backed, suitable
 //     for production use. Requires a running PostgreSQL instance and the worklease
 //     schema applied.
+//   - [github.com/aetomala/worklease/backend/etcd] — etcd-backed, suitable for
+//     production use. Requires a running etcd cluster; there is no schema to apply.
 //   - [github.com/aetomala/worklease/backend/memory] — in-memory, suitable for
 //     unit tests within a single process.
 package worklease

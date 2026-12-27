@@ -228,7 +228,7 @@ func (mb *memoryBackend) Renew(ctx context.Context, record backend.LeaseRecord, 
 
 	// ===== STEP 4: Check Expiry =====
 	// A lease is renewable only while now < expiresAt — mirrors postgres
-	// expires_at > NOW(), so both backends refuse renewal at the boundary.
+	// expires_at > NOW(), so both refuse renewal at the boundary.
 	if !mb.clock.Now().Before(r.expiresAt) {
 		return backend.ErrLeaseExpired
 	}

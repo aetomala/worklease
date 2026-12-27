@@ -152,6 +152,8 @@ type Lease interface {
 	// error: the write succeeds and revives the lease.
 	// A nil or empty state clears the stored state: ReadCheckpoint then returns a
 	// nil State on every backend.
+	// A context or storage error does not mean that nothing was written: the write
+	// may have taken effect, or may still take effect after Checkpoint has returned.
 	Checkpoint(ctx context.Context, token Token, state []byte) error
 
 	// Renew extends the lease expiration time. Returns ErrFenced if the token's
@@ -245,8 +247,10 @@ func (t Token) FencingToken() uint64 {
 }
 
 // ExpiresAt returns the lease expiry recorded at acquisition, as reported by the
-// backend's clock. It is not updated by Renew or Checkpoint. For a bound that
-// reflects renewals, call LeaseWindow with the renewal context.
+// backend. The PostgreSQL backend reads it from the database clock, and the etcd
+// backend computes it on the worker's clock. It is not updated by Renew or
+// Checkpoint. For a bound that reflects renewals, call LeaseWindow with the
+// renewal context.
 func (t Token) ExpiresAt() time.Time {
 	return t.expiresAt
 }

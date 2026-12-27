@@ -15,7 +15,7 @@ const rootImportPath = "github.com/aetomala/worklease"
 
 // backendDirs lists package backend and the backend implementation packages,
 // relative to this package's directory.
-var backendDirs = []string{".", "memory", "postgres", "conformance"}
+var backendDirs = []string{".", "memory", "postgres", "etcd", "conformance"}
 
 // forEachImport calls fn with the slash-separated file path, the import spec,
 // and the unquoted import path for every import of every non-test Go file in

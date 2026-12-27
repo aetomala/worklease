@@ -1,7 +1,9 @@
 package integration_test
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -12,8 +14,10 @@ import (
 	"github.com/lib/pq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/aetomala/worklease/backend"
+	"github.com/aetomala/worklease/backend/etcd"
 	"github.com/aetomala/worklease/backend/memory"
 	"github.com/aetomala/worklease/backend/postgres"
 )
@@ -62,6 +66,16 @@ const (
 	msgRequirePostgres  = "WORKLEASE_REQUIRE_POSTGRES is set but WORKLEASE_TEST_POSTGRES_DSN is not"
 )
 
+// The etcd environment variables, the harness name, and the messages for
+// missing etcd endpoints.
+const (
+	envEtcdEndpoints = "WORKLEASE_TEST_ETCD_ENDPOINTS"
+	envRequireEtcd   = "WORKLEASE_REQUIRE_ETCD"
+	harnessNameEtcd  = "etcd backend"
+	msgSkipEtcd      = "WORKLEASE_TEST_ETCD_ENDPOINTS not set — skipping etcd integration specs"
+	msgRequireEtcd   = "WORKLEASE_REQUIRE_ETCD is set but WORKLEASE_TEST_ETCD_ENDPOINTS is not"
+)
+
 // SQL the PostgreSQL harness runs. The search_path of every pooled
 // connection is integrationSchema, so none of these touch other schemas.
 const (
@@ -102,6 +116,8 @@ var _ = runIntegration(memoryHarness())
 
 var _ = runIntegration(postgresHarness())
 
+var _ = runIntegration(etcdHarness())
+
 // The memoryHarness function returns the harness named "memory backend".
 func memoryHarness() harness {
 	return harness{
@@ -141,6 +157,50 @@ func postgresHarness() harness {
 			if pgDB == nil {
 				Skip(msgSkipPostgres)
 			}
+		},
+	}
+}
+
+// The etcdHarness function returns the harness named "etcd backend". Each spec
+// gets its own client and a fresh prefix under "integration/". The expire
+// function revokes the etcd lease that holds the live key, which deletes the key
+// as its expiry would.
+func etcdHarness() harness {
+	var client *clientv3.Client
+	return harness{
+		name: harnessNameEtcd,
+		newEnv: func() testEnv {
+			prefix := fmt.Sprintf("integration/%d-%d/", os.Getpid(), time.Now().UnixNano())
+			b, err := etcd.New(client, etcd.WithPrefix(prefix))
+			Expect(err).NotTo(HaveOccurred())
+			return testEnv{
+				backend: b,
+				expire: func(workID string) {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					live, err := client.Get(ctx, prefix+"live/"+workID)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(live.Kvs).To(HaveLen(1))
+					_, err = client.Revoke(ctx, clientv3.LeaseID(live.Kvs[0].Lease))
+					Expect(err).NotTo(HaveOccurred())
+				},
+			}
+		},
+		beforeEach: func() {
+			endpoints := os.Getenv(envEtcdEndpoints)
+			if endpoints == "" {
+				if os.Getenv(envRequireEtcd) != "" {
+					Fail(msgRequireEtcd)
+				}
+				Skip(msgSkipEtcd)
+			}
+			var err error
+			client, err = clientv3.New(clientv3.Config{
+				Endpoints:   strings.Split(endpoints, ","),
+				DialTimeout: 5 * time.Second,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(client.Close)
 		},
 	}
 }

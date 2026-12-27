@@ -11,6 +11,34 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [v1.1.0] — 2026-12-26
+
+v1.1.0 adds a backend for etcd. It changes no existing exported identifier and no behavior of the PostgreSQL and in-memory backends. `gorelease -base=v1.0.1` reports no incompatible change. The `go 1.26.0` line is unchanged, but the module now requires the etcd client and gRPC; `UPGRADING.md` lists the module versions that can move in your program.
+
+### Known issues
+
+- On PostgreSQL with pgx, a `Checkpoint` that returned a deadline error can still take effect later and replace a newer checkpoint (#171). v1.0.0 and v1.0.1 have the same problem. It did not happen with lib/pq in the same tests.
+
+### Added
+
+- `backend/etcd`: a production backend for etcd, created with `etcd.New(client, opts...)` and `etcd.WithPrefix` (#166, ADR-0021). It passes the same conformance and integration suites as the PostgreSQL backend. The README lists what to check before production use: access to the cluster, the TTL, client keepalive, a limit per request for short TTLs, the checkpoint size, compaction and snapshot restores. The module's `go.mod` now requires `go.etcd.io/etcd/client/v3` v3.7.5, which brings gRPC and protobuf; a program that does not import `backend/etcd` does not compile them, but its versions of these modules can move (see `UPGRADING.md`).
+
+### Changed
+
+- CI: a new job runs the `backend/etcd` and `integration` suites on etcd 3.5, 3.6 and 3.7 (#166).
+- CI: `actions/checkout` and `actions/setup-go` updated to v7 (#164).
+- Go toolchain directive bumped from go1.26.10 to go1.26.12 for GO-2026-7052, GO-2026-7051 and GO-2026-6859, reachable standard-library vulnerabilities fixed in go1.26.11 and go1.26.12. The `go 1.26.0` line is unchanged.
+- Tests: specs for calls that overlap on one work ID, such as `Renew` with `Release`, run on the memory, PostgreSQL and etcd backends (#166). The specs in `backend/conformance` are unchanged.
+
+### Documentation
+
+- ADR-0021 records the design of the etcd backend. ADR-0006 is amended: a backend that has to read before it writes may decide again when it loses a race, within one attempt. ADR-0015 is amended: specs for overlapping calls are kept outside the conformance suite.
+- The README says how to secure an etcd cluster and that checkpoints are not encrypted.
+- The README, `UPGRADING.md` and `docs/ARCHITECTURE.md` name an open problem on PostgreSQL with pgx: a `Checkpoint` that timed out can replace a newer one (#171). The comments on `Lease.Checkpoint` and `backend.Backend` say that a context or storage error does not mean that nothing was written.
+- `CONTRIBUTING.md` shows how to run the integration suite and the leader-loss spec on etcd.
+
+---
+
 ## [v1.0.1] — 2026-10-28
 
 v1.0.1 changes no exported identifier and no library behavior. It adds CI, test and documentation work, a security policy, a code of conduct and contribution templates. `gorelease -base=v1.0.0` reports no change to the exported API. The module's `go.mod` now requires `github.com/jackc/pgx/v5` v5.11.0, which only the tests import; the `go 1.26.0` line is unchanged.

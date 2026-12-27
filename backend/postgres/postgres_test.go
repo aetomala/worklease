@@ -14,18 +14,23 @@ import (
 	"github.com/aetomala/worklease/backend"
 	"github.com/aetomala/worklease/backend/conformance"
 	wlpostgres "github.com/aetomala/worklease/backend/postgres"
+	"github.com/aetomala/worklease/internal/overlap"
 	"github.com/aetomala/worklease/leader"
 	"github.com/aetomala/worklease/pool"
 	"github.com/aetomala/worklease/worker"
 )
 
-var _ = Describe("conformance", conformance.RunSuite(func() backend.Backend {
+func newCleanBackend() backend.Backend {
 	_, err := db.Exec("DELETE FROM worklease_leases")
 	Expect(err).NotTo(HaveOccurred())
 	b, err := wlpostgres.New(db)
 	Expect(err).NotTo(HaveOccurred())
 	return b
-}))
+}
+
+var _ = Describe("conformance", conformance.RunSuite(newCleanBackend))
+
+var _ = Describe("overlapping calls", overlap.RunSuite(newCleanBackend))
 
 var _ = Describe("Backend (postgres)", func() {
 	var (

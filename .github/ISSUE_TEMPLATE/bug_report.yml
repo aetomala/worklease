@@ -29,6 +29,7 @@ body:
         - PostgreSQL with github.com/lib/pq
         - PostgreSQL with github.com/jackc/pgx/v5/stdlib
         - PostgreSQL with another driver
+        - etcd (backend/etcd)
         - Another backend
     validations:
       required: true

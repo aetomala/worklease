@@ -1,5 +1,13 @@
 # Upgrading worklease
 
+## v1.0.1 → v1.1.0
+
+No code or schema change is required. v1.1.0 adds `backend/etcd` and changes no existing exported identifier. The `go 1.26.0` line is unchanged.
+
+**Module versions can move.** The module's `go.mod` now requires the etcd client, which brings gRPC v1.83.2 and protobuf v1.36.11, and it raises `golang.org/x/net` to v0.64.0, `golang.org/x/sys` to v0.50.0, `golang.org/x/text` to v0.44.0 and `golang.org/x/sync` to v0.25.0. If your program uses one of these modules at an older version, it moves to at least the version listed here, even if you never import `backend/etcd`. The module's [`go.mod`](go.mod) has the full list. A program that uses none of them gets no new line in its `go.mod`, and no etcd or gRPC code is compiled into a program that does not import them.
+
+**Known issue.** With pgx, a `Checkpoint` that returned a deadline error can still take effect later and replace a newer checkpoint ([#171](https://github.com/aetomala/worklease/issues/171)). v1.0.0 and v1.0.1 have the same problem.
+
 ## v1.0.0 → v1.0.1
 
 No code or schema change is required. v1.0.1 changes no exported identifier and no library behavior. The module's `go.mod` now requires `github.com/jackc/pgx/v5` v5.11.0, which only the tests import; the `go 1.26.0` line is unchanged.

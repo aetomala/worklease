@@ -71,3 +71,7 @@ keeps the policy decision in one place.
 - `acquire.go` — wait+retry loop implementation
 - `backend/backend.go` — `Backend.Acquire` interface contract
 - ADR-0005 — `WithWaitForLease` and `WithPollInterval` option design
+
+## Amendment (2026-12-24) — re-evaluating a lost guard is part of one attempt
+
+"Never retries" is about a held lease: `Backend.Acquire` returns `ErrLeaseHeld` at once, and waiting stays in the library core. It does not forbid a backend from finishing the attempt it started. A backend whose `Acquire` has to read before it writes, such as etcd, may find that another operation changed what it read. It then reads and decides again until its write commits, the lease is held, or a request fails (ADR-0021). The PostgreSQL backend needs no such loop, because the database checks a blocked statement's `WHERE` clause again itself.
