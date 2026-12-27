@@ -1671,10 +1671,12 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 - State which `Acquire` attempts draw from the fencing sequence (#159)
 - Add a security policy, a code of conduct, issue and pull request templates, and Dependabot for GitHub Actions (#161)
 
-### v1.1 — In development
+### v1.1 — Released (v1.1.0, 2026-12-26)
 
 - Add an etcd backend, tested on etcd 3.5, 3.6 and 3.7 (#166, ADR-0021)
 - Run specs for overlapping calls on every backend (#166)
+- Refuse delayed and repeated writes in the etcd backend, and document client keepalive and short TTLs (#172)
+- Document how to secure an etcd cluster, and the open problem with a late `Checkpoint` on PostgreSQL with pgx (#171)
 
 ### Unscheduled (post-1.0)
 
@@ -1720,4 +1722,4 @@ ADR-0012, ADR-0013, and ADR-0016. v0.7 adds dated amendments to ADR-0002, ADR-00
 
 ---
 
-*Last updated: October 2026 — v1.0 (v1.0.1)*
+*Last updated: December 2026 — v1.1 (v1.1.0)*
