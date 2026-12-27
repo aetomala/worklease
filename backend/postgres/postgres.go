@@ -11,6 +11,9 @@
 // COMMITTED for the role worklease connects as, for example with ALTER ROLE
 // ... SET default_transaction_isolation = 'read committed'.
 //
+// Every statement must reach the primary server. Checkpoint and ReadCheckpoint
+// can fail when a proxy sends their reads to a replica that is behind.
+//
 // The schema is in schema.sql in this package's directory. Applying and
 // migrating it is the caller's responsibility (ADR-0017).
 //
@@ -49,6 +52,16 @@ SET holder_id      = EXCLUDED.holder_id,
 WHERE worklease_leases.expires_at < NOW()
 RETURNING fencing_token, expires_at`
 
+	// The queryCheckpointRead query returns the row's version, xmin: the ID of the
+	// transaction that last wrote the row. Every statement of this backend runs in
+	// a transaction of its own, so every write to the lease changes the version.
+	queryCheckpointRead = `
+SELECT xmin::text, exit_mode IS NOT NULL
+FROM worklease_leases
+WHERE work_id       = $1
+  AND holder_id     = $2
+  AND fencing_token = $3`
+
 	queryCheckpoint = `
 UPDATE worklease_leases
 SET checkpoint = $1,
@@ -57,7 +70,8 @@ SET checkpoint = $1,
 WHERE work_id       = $3
   AND holder_id     = $4
   AND fencing_token = $5
-  AND exit_mode IS NULL`
+  AND exit_mode IS NULL
+  AND xmin::text    = $6`
 
 	queryRenew = `
 UPDATE worklease_leases
@@ -85,8 +99,8 @@ WHERE work_id       = $1
   AND fencing_token = $3
   AND expires_at    > NOW()`
 
-	// The queryHolderCheck query classifies a zero-row Checkpoint or Release: no
-	// row means fenced; a row means the holder declared an exit or the lease expired.
+	// The queryHolderCheck query classifies a zero-row Release: no row means
+	// fenced; a row means the holder declared an exit or the lease expired.
 	queryHolderCheck = `
 SELECT 1
 FROM worklease_leases
@@ -178,12 +192,14 @@ func (p *postgresBackend) Acquire(ctx context.Context, workID, holderID string, 
 }
 
 // Checkpoint persists state and extends the lease. Returns ErrFenced if the
-// record no longer matches the stored lease, and ErrLeaseExpired, without
-// writing, if the holder has already declared an exit with Release. A lease
-// that lapsed with no declared exit and no successor is revived: the write
-// matches on holder ID and fencing token, not on expiry.
+// record no longer matches the stored lease, and ErrLeaseExpired if
+// the holder has already declared an exit with Release. A lease that lapsed
+// with no declared exit and no successor is revived, because Checkpoint does
+// not look at the expiry. The write names the row version that Checkpoint read.
+// If another call wrote to the lease since that read, Checkpoint reads and
+// decides again. A write that arrives after the call has returned therefore
+// takes effect only if nothing was written since (ADR-0022).
 func (p *postgresBackend) Checkpoint(ctx context.Context, record backend.LeaseRecord, state []byte, ttl time.Duration) error {
-	// ===== STEP 1: Write State and Extend the Lease =====
 	ttlStr := formatInterval(ttl)
 	// A nil or empty state is stored as NULL (ADR-0019 D-26). Pass an untyped nil: lib/pq
 	// sends a nil []byte as an empty bytea, while pgx sends NULL.
@@ -191,31 +207,44 @@ func (p *postgresBackend) Checkpoint(ctx context.Context, record backend.LeaseRe
 	if len(state) > 0 {
 		stateArg = state
 	}
-	result, err := p.db.ExecContext(ctx, queryCheckpoint, stateArg, ttlStr, record.WorkID, record.HolderID, record.FencingToken)
-	if err != nil {
-		return fmt.Errorf("postgres: Checkpoint: %w", withCtxErr(ctx, err))
-	}
 
-	// ===== STEP 2: Check Rows Affected =====
-	n, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("postgres: Checkpoint: %w", withCtxErr(ctx, err))
-	}
-	if n > 0 {
-		return nil
-	}
+	refused := "" // Version that the previous update named; empty before the first
+	for {
+		// ===== STEP 1: Read the Row Version =====
+		var (
+			version string
+			exited  bool
+		)
+		err := p.db.QueryRowContext(ctx, queryCheckpointRead, record.WorkID, record.HolderID, record.FencingToken).Scan(&version, &exited)
+		if errors.Is(err, sql.ErrNoRows) {
+			return backend.ErrFenced
+		}
+		if err != nil {
+			return fmt.Errorf("postgres: Checkpoint: %w", withCtxErr(ctx, err))
+		}
+		if exited {
+			return backend.ErrLeaseExpired
+		}
+		if version == refused {
+			return errors.New("postgres: Checkpoint: the update changed no row, but the lease did not change: a trigger or a row security policy skipped the update, or the read came from a replica")
+		}
 
-	// ===== STEP 3: Classify Zero Rows — Fenced or Exit Declared =====
-	var one int
-	err = p.db.QueryRowContext(ctx, queryHolderCheck, record.WorkID, record.HolderID, record.FencingToken).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return backend.ErrFenced
-	}
-	if err != nil {
-		return fmt.Errorf("postgres: Checkpoint: %w", withCtxErr(ctx, err))
-	}
+		// ===== STEP 2: Write State and Extend the Lease =====
+		result, err := p.db.ExecContext(ctx, queryCheckpoint, stateArg, ttlStr, record.WorkID, record.HolderID, record.FencingToken, version)
+		if err != nil {
+			return fmt.Errorf("postgres: Checkpoint: %w", withCtxErr(ctx, err))
+		}
 
-	return backend.ErrLeaseExpired
+		// ===== STEP 3: Check Rows Affected =====
+		n, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("postgres: Checkpoint: %w", withCtxErr(ctx, err))
+		}
+		if n > 0 {
+			return nil
+		}
+		refused = version
+	}
 }
 
 // Renew extends the lease expiration time. Returns ErrFenced if the record's

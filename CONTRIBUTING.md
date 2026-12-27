@@ -63,6 +63,8 @@ WORKLEASE_TEST_POSTGRES_DSN="postgres://user:pass@localhost/worklease_test?sslmo
     go test -race -tags integration ./backend/postgres/...
 ```
 
+The user in the DSN must be able to create tables and roles, because one spec runs every method as a role with only the documented permissions. A superuser can do both, and so can a user with `CREATEROLE` that owns the database.
+
 The same variable, `WORKLEASE_TEST_POSTGRES_DSN`, also runs the `integration/` suite against PostgreSQL, in its own schema `worklease_integration`: `go test ./integration/...`. With `WORKLEASE_REQUIRE_POSTGRES` set, a missing DSN fails that suite too instead of skipping its PostgreSQL specs.
 
 Both suites open `github.com/lib/pq` by default. Set `WORKLEASE_TEST_POSTGRES_DRIVER=pgx` to run them on `github.com/jackc/pgx/v5/stdlib` instead (`make test-pgx` does this, and `make ci` includes it); any value other than `postgres` or `pgx` fails the suite. CI runs both drivers.

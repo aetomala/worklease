@@ -634,6 +634,20 @@ decisions are made by the database, not by the client. This is intentional; see
 
 ### Checkpoint — Conditional Update
 
+`Checkpoint` takes two statements (ADR-0022). The first reads the version of the row:
+
+```sql
+SELECT xmin::text, exit_mode IS NOT NULL
+FROM worklease_leases
+WHERE work_id       = $1
+  AND holder_id     = $2
+  AND fencing_token = $3
+```
+
+No row means that the worker has been superseded, or that the row was deleted: `ErrFenced`. A
+declared exit returns `ErrLeaseExpired`, because a holder cannot write after `Release` (ADR-0018).
+Otherwise the second statement writes, and names the version:
+
 ```sql
 UPDATE worklease_leases
 SET checkpoint = $1,
@@ -643,17 +657,22 @@ WHERE work_id       = $3
   AND holder_id     = $4
   AND fencing_token = $5
   AND exit_mode IS NULL
+  AND xmin::text    = $6
 ```
 
-Zero rows updated means either that the worker has been superseded or that it has already
-declared an exit. A follow-up `queryHolderCheck` (shown under Release) tells them apart: no
-matching row returns `ErrFenced`; a matching row returns `ErrLeaseExpired`, because a holder
-cannot write after `Release` (ADR-0018). `Checkpoint` never writes an exit column. A lease that
-lapsed with no declared exit can still be revived by its holder's `Checkpoint` if no successor
-has acquired it.
+`xmin` is a system column of PostgreSQL: the ID of the transaction that last wrote the row. Every
+statement of the backend runs in its own transaction, so every write to a lease changes it. Zero
+rows updated normally means that another call wrote to the lease after the read, so `Checkpoint`
+reads and decides again. A write that arrives after its call has returned, because the server or the network
+stalled, therefore cannot replace a newer checkpoint. If the next read returns the version that the
+update had named, repeating at once would not help: a trigger or a row security policy skipped the
+update, or the read came from a replica that is behind. `Checkpoint` then returns an error.
+
+`Checkpoint` never writes an exit column. A lease that lapsed with no declared exit can still be
+revived by its holder's `Checkpoint` if no successor has acquired it.
 
 The `AND fencing_token = $5` clause is the fencing enforcement. It is evaluated atomically by
-PostgreSQL. There is no Lua script, no optimistic retry, no distributed clock dependency.
+PostgreSQL. There is no Lua script and no distributed clock dependency.
 
 ### Renew — Same Pattern, No Checkpoint Write
 
@@ -695,8 +714,8 @@ successor acquires without waiting for the TTL (ADR-0012). The checkpoint column
 touched: the final checkpoint written by the last `Checkpoint` call survives, and the successor
 reads it with `PrevExit` set to the declared mode.
 
-When zero rows are updated, the shared holder check classifies the result — fencing first,
-then expiry:
+When zero rows are updated, a follow-up query, `queryHolderCheck`, classifies the result —
+fencing first, then expiry:
 
 ```sql
 SELECT 1
@@ -1555,7 +1574,7 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 
 **R14 — An etcd node that stops answering can cost every lease.** The etcd client sends requests to the cluster's nodes in turn. If a node freezes while its connections stay open, a client without keepalive does not notice and keeps using it. A renewal takes several requests, so renewals get stuck until the holder's window closes. A longer TTL only delays this. Fencing is unaffected. Set `DialKeepAliveTime` and `DialKeepAliveTimeout` on the client, as the README example does; the caller owns the client, so the backend cannot do it. Keepalive needs about 13 seconds to drop such a node, so a TTL below 30 seconds also needs the limit per request that the README shows.
 
-**R15 — On PostgreSQL with pgx, a late `Checkpoint` can replace a newer one.** Open (#171). When the server process or the network stalls after the statement was sent, pgx gives up the connection at the deadline and `Checkpoint` returns an error, but the server can still run the statement when it continues. The statement matches on the holder, the fencing token and an undeclared exit, not on whether a newer checkpoint was stored. In tests that forced such a stall it replaced the newer checkpoint in 10 of 10 runs with pgx v5.11.0 and in none with lib/pq. Fencing is unaffected: both writes come from the current holder. The etcd backend refuses such a write (ADR-0021).
+**R15 — On PostgreSQL with pgx, a late `Checkpoint` could replace a newer one.** Resolved in v1.1.1 (#171, ADR-0022). When the server process or the network stalled after the statement was sent, pgx gave up the connection at the deadline and `Checkpoint` returned an error, but the server still ran the statement when it continued. In tests that forced such a stall, the late statement replaced a newer checkpoint in 10 of 10 runs with pgx v5.11.0 and in none with lib/pq. `Checkpoint` now names the row version that it read, and the late statement changes nothing if the lease was written to since. A process that still runs an older version keeps the problem.
 
 ---
 
@@ -1678,6 +1697,10 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 - Refuse delayed and repeated writes in the etcd backend, and document client keepalive and short TTLs (#172)
 - Document how to secure an etcd cluster, and the open problem with a late `Checkpoint` on PostgreSQL with pgx (#171)
 
+### v1.1.1 — In development
+
+- Stop a late `Checkpoint` from replacing a newer one on PostgreSQL (#171, ADR-0022)
+
 ### Unscheduled (post-1.0)
 
 - Redis backend
@@ -1711,14 +1734,15 @@ the decision made, and the consequences — including the alternatives that were
 | [0018](adr/0018-explicit-lease-exit-modes.md) | Explicit lease exit modes — holders declare how they exit; successors read `PrevExit` (amended v0.7: `clean_handoff` dropped) | Accepted |
 | [0019](adr/0019-v0.8-api-audit.md) | 1.0 API audit — sentinels in `backend`, `internal/testutil`, exported no-op observers, interface growth policy | Accepted |
 | [0020](adr/0020-v1-compatibility-promise.md) | v1 compatibility promise — error text, interface growth, defaults, schema, supported Go, deprecation, conformance suite (amended v1.0.1: the compatibility check runs on every pull request; the PostgreSQL suites run on lib/pq and pgx) | Accepted |
-| [0021](adr/0021-etcd-backend.md) | etcd backend — key layout, write conditions, lease handling, supported versions | Accepted |
+| [0021](adr/0021-etcd-backend.md) | etcd backend — key layout, write conditions, lease handling, supported versions (amended v1.1.1: `Checkpoint` on PostgreSQL takes two statements) | Accepted |
+| [0022](adr/0022-checkpoint-row-version.md) | `Checkpoint` on PostgreSQL compares the row version (`xmin`), so a late write cannot replace a newer checkpoint | Accepted |
 
 ADR-0007 and ADR-0010 carry v0.4 amendments (observer event-struct redesign; leader lifecycle
 callbacks). ADR-0004 and ADR-0005 carry v0.5 amendments (renewal bounded retry; acquire ctx.Err()
 propagation). ADR-0013 shipped in v0.5; ADR-0016's global-fencing-sequence component shipped in
 v0.5, and its retention component (`Forget` / `Vacuum.Sweep`) is Accepted for v0.6. ADR-0018
 (explicit exit modes) is Accepted for v0.6 and carries dated amendments to ADR-0010, ADR-0011,
-ADR-0012, ADR-0013, and ADR-0016. v0.7 adds dated amendments to ADR-0002, ADR-0004, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, and ADR-0018. v0.8 adds ADR-0019 and dated amendments to ADR-0007, ADR-0011, and ADR-0015. v1.0 adds ADR-0020 and dated amendments to ADR-0019. v1.0.1 adds dated amendments to ADR-0020. v1.1 adds ADR-0021 and dated amendments to ADR-0006 and ADR-0015.
+ADR-0012, ADR-0013, and ADR-0016. v0.7 adds dated amendments to ADR-0002, ADR-0004, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, and ADR-0018. v0.8 adds ADR-0019 and dated amendments to ADR-0007, ADR-0011, and ADR-0015. v1.0 adds ADR-0020 and dated amendments to ADR-0019. v1.0.1 adds dated amendments to ADR-0020. v1.1 adds ADR-0021 and dated amendments to ADR-0006 and ADR-0015. v1.1.1 adds ADR-0022 and a dated amendment to ADR-0021.
 
 ---
 

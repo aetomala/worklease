@@ -9,6 +9,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- `backend/postgres`: a `Checkpoint` that returned an error because the server or the network stalled can no longer replace a newer checkpoint later (#171, ADR-0022). This happened with pgx. `Checkpoint` now reads the version of the row, the system column `xmin`, and its update takes effect only if nothing was written to the lease since. If something was, it reads and decides again. There is no schema change.
+
+### Changed
+
+- `backend/postgres`: `Checkpoint` takes two statements instead of one. Its role must be able to read the system column `xmin`, which `SELECT` on the table includes, and its read must reach the primary server (see `UPGRADING.md`).
+- `backend/postgres`: if PostgreSQL skips the update of a `Checkpoint` although the lease did not change, for example because of a trigger, the call returns an error that names the cause. Before, it returned `ErrLeaseExpired`.
+
+### Documentation
+
+- The README lists the permissions that the PostgreSQL role needs.
+
 ---
 
 ## [v1.1.0] — 2026-12-26
