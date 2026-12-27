@@ -43,7 +43,7 @@
 // default settings. A renewal can take longer than one request timeout, because
 // it may wait for the election first; in tests with default settings it took up
 // to 17 seconds on a busy machine. Keep the TTL minus the renewal interval well
-// above that.
+// above that, unless the client limits each request.
 // A TTL is rounded up to whole seconds, and the server raises a short one to a
 // minimum set by its election timeout, 2 seconds with default settings.
 //

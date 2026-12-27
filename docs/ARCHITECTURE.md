@@ -761,11 +761,11 @@ the work ID.
 
 **Extending a lease.** etcd keepalive ignores the TTL a caller asks for, so `Checkpoint` and `Renew`
 grant a new etcd lease, attach the live key to it in the write transaction, and revoke the lease
-that the write displaced. After a failed write they revoke nothing, because the write may have
-committed. The conditions above also refuse a write that arrives late: a `Checkpoint` whose call has
-returned cannot replace a newer one, and neither method can undo a newer renewal. `Checkpoint` writes
-the renewal ID that it read, so a `Renew` does not lose to it unless the lease had lapsed in
-between.
+that the write displaced, except when `Renew` finds that an earlier copy of its own write already
+committed. After a failed write they revoke nothing, because the write may have committed. The
+conditions above also apply to a write that arrives late: a `Checkpoint` whose call has returned
+cannot replace a newer one, and neither method can undo a newer renewal. `Checkpoint` writes the
+renewal ID that it read, so a `Renew` does not lose to it unless the lease had lapsed in between.
 
 **Reading first.** `Checkpoint`, `Renew` and `Release` check their conditions with a read before
 they write. etcd holds a read until the cluster has a leader, while a grant sent without a leader
