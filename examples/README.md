@@ -2,7 +2,7 @@
 
 Runnable examples demonstrating lease-based work coordination with `worklease`.
 Each example uses the in-memory backend — no infrastructure required.
-Swap in the PostgreSQL backend for production use.
+Swap in the PostgreSQL or etcd backend for production use.
 
 ---
 

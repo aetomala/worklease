@@ -152,6 +152,8 @@ type Lease interface {
 	// error: the write succeeds and revives the lease.
 	// A nil or empty state clears the stored state: ReadCheckpoint then returns a
 	// nil State on every backend.
+	// A context or storage error does not mean that nothing was written: the write
+	// may have taken effect, or may still take effect after Checkpoint has returned.
 	Checkpoint(ctx context.Context, token Token, state []byte) error
 
 	// Renew extends the lease expiration time. Returns ErrFenced if the token's

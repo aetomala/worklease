@@ -113,7 +113,7 @@ Revokes run on a context limited to one second that survives cancellation of the
 
 `Checkpoint`, `Renew` and `Release` check their conditions with a read before they write. `Checkpoint` and `Renew` also take from it what their write compares (decision 5). The read comes before the grant and the write because of leader changes: etcd holds a read until a leader is elected, usually within a few seconds, while a lease grant or a write sent without a leader can wait for the server's whole request timeout, 7 seconds with default settings. A holder that starts a renewal during an election could lose much of a short lease window to that wait. A fenced or expired holder also learns so without writing.
 
-A request that is already in flight when the leader fails can still wait that long, and a renewal can take longer than one request timeout, because its first read may wait for the election before a later request times out. The time between a renewal and the end of the lease must be longer than that; see Consequences.
+A request that is already in flight when the leader fails can still wait that long, and a renewal can take longer than one request timeout, because its first read may wait for the election before a later request times out. Without a limit per request, the time between a renewal and the end of the lease must be longer than that; see Consequences.
 
 ### 10. The cluster sets a minimum TTL
 
