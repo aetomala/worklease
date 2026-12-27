@@ -22,6 +22,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - The README lists the permissions that the PostgreSQL role needs.
 
+### Chore
+
+- CI also runs the `backend/etcd` and `integration` suites on Go 1.27, with etcd 3.7 (#179).
+- The CI workflows have read-only access to the repository and reference every Action by commit (#179).
+
 ---
 
 ## [v1.1.0] — 2026-12-26

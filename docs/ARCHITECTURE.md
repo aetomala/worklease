@@ -1528,7 +1528,8 @@ slice-aliasing invariants. A new backend must pass it before it is considered co
 All tests run with `-race`. The CI pipeline runs five jobs: `lint + gofmt + go mod tidy +
 govulncheck`, `test + postgres service container` (a matrix over Go 1.26.x and 1.27.x and the
 lib/pq and pgx v5 drivers, selected by `WORKLEASE_TEST_POSTGRES_DRIVER`),
-`etcd` (the backend and integration suites on etcd 3.5, 3.6 and 3.7),
+`etcd` (the backend and integration suites on etcd 3.5, 3.6 and 3.7 with Go 1.26, and on 3.7 with
+Go 1.27),
 `build examples` (which also runs each example with a 60-second limit), and, on pull requests only,
 `API compatibility`, which runs a pinned `gorelease` against the newest `v*` tag and fails on an
 incompatible change to the exported API other than a method added to an interface that ADR-0020
@@ -1700,6 +1701,7 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 ### v1.1.1 — In development
 
 - Stop a late `Checkpoint` from replacing a newer one on PostgreSQL (#171, ADR-0022)
+- Test the etcd backend on Go 1.27 in CI, and pin the workflows' Actions and permissions (#179)
 
 ### Unscheduled (post-1.0)
 
