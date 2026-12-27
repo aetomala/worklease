@@ -34,6 +34,7 @@ type faults struct {
 	beforeWrite  func()             // Runs before the next transaction that puts or deletes a key is sent
 	beforeRevoke func()             // Runs before the next lease revoke is sent
 	onReply      func()             // Runs after the next such transaction commits, before its reply is returned
+	held         chan func() bool   // Receives the next such transaction in place of the server; the call then waits for its context to end
 	replyError   error              // Replaces the reply of the next such transaction that commits
 	counts       map[string]int     // Requests by full gRPC method name
 	granted      []clientv3.LeaseID // Leases granted through this client, in order
@@ -78,6 +79,19 @@ func (f *faults) intercept(ctx context.Context, method string, req, reply any, c
 	write := isWrite(req)
 	if write {
 		f.run(&f.beforeWrite)
+		f.mu.Lock()
+		held := f.held
+		f.held = nil
+		f.mu.Unlock()
+		if held != nil {
+			held <- func() bool {
+				var late etcdserverpb.TxnResponse
+				err := invoke(context.Background(), method, req, &late, conn, opts...)
+				return err == nil && late.Succeeded
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
 	}
 	if method == methodRevoke {
 		if deadline, ok := ctx.Deadline(); ok {
@@ -136,6 +150,9 @@ func (f *faults) unused() []string {
 	}
 	if f.onReply != nil {
 		names = append(names, "onReply")
+	}
+	if f.held != nil {
+		names = append(names, "held")
 	}
 	if f.replyError != nil {
 		names = append(names, "replyError")

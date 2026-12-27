@@ -81,6 +81,13 @@ var _ = Describe("Backend (etcd) with faults", func() {
 		succeed(err)
 		return resp.TTL
 	}
+	attachedTo := func() clientv3.LeaseID {
+		GinkgoHelper()
+		resp, err := client.Get(ctx, prefix+"live/"+workID)
+		succeed(err)
+		Expect(resp.Kvs).To(HaveLen(1))
+		return clientv3.LeaseID(resp.Kvs[0].Lease)
+	}
 	sweep := func(opts backend.SweepOptions) int64 {
 		GinkgoHelper()
 		n, err := b.Sweep(ctx, opts)
@@ -97,6 +104,18 @@ var _ = Describe("Backend (etcd) with faults", func() {
 				succeed(b.Renew(ctx, rec, ttl))
 				expectHeld(workID)
 			})
+
+			It("does not make Renew start again", func() {
+				rec := acquire(workID, "a", ttl)
+				clear(f.counts)
+				f.beforeWrite = func() { succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl)) }
+				succeed(b.Renew(ctx, rec, ttl))
+				total := 0
+				for _, n := range f.counts {
+					total += n
+				}
+				Expect(total).To(Equal(8), "requests by method: %v", f.counts) // Four for each call
+			})
 		})
 
 		Context("when Renew runs inside Checkpoint", func() {
@@ -112,6 +131,128 @@ var _ = Describe("Backend (etcd) with faults", func() {
 				f.beforeRevoke = func() { succeed(b.Renew(ctx, rec, ttl)) }
 				succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
 				expectHeld(workID)
+			})
+
+			It("attaches an etcd lease that was granted after the renewal", func() {
+				rec := acquire(workID, "a", ttl)
+				f.beforeWrite = func() { succeed(b.Renew(ctx, rec, ttl)) }
+				succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
+				Expect(f.granted).To(HaveLen(4)) // Acquire, the first pass, Renew, the second pass
+				Expect(attachedTo()).To(Equal(f.granted[3]))
+				Expect(timeToLive(f.granted[1])).To(Equal(revoked))
+			})
+		})
+
+		Context("when Renew runs inside Renew", func() {
+			It("succeeds for both and attaches the etcd lease that was granted last", func() {
+				rec := acquire(workID, "a", ttl)
+				f.beforeWrite = func() { succeed(b.Renew(ctx, rec, ttl)) }
+				succeed(b.Renew(ctx, rec, ttl))
+				Expect(f.granted).To(HaveLen(4)) // Acquire, the first pass, the inner Renew, the second pass
+				Expect(attachedTo()).To(Equal(f.granted[3]))
+				Expect(timeToLive(f.granted[1])).To(Equal(revoked))
+			})
+		})
+
+		Context("when a write arrives after its call returned", func() {
+			// The holdWrite function runs call with a short deadline and keeps its
+			// write from the server. It returns the function that delivers it.
+			holdWrite := func(call func(ctx context.Context) error) (deliver func() bool) {
+				GinkgoHelper()
+				held := make(chan func() bool, 1)
+				f.held = held
+				callCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+				defer cancel()
+				err := call(callCtx)
+				Expect(errors.Is(err, context.DeadlineExceeded)).To(BeTrue(), "error: %v", err)
+				Expect(held).To(HaveLen(1))
+				return <-held
+			}
+
+			It("Checkpoint does not replace a newer checkpoint", func() {
+				rec := acquire(workID, "a", ttl)
+				deliver := holdWrite(func(ctx context.Context) error { return b.Checkpoint(ctx, rec, []byte("old"), ttl) })
+				succeed(b.Checkpoint(ctx, rec, []byte("new"), ttl))
+				deliver()
+				Expect(readCheckpoint(rec).State).To(Equal([]byte("new")))
+				expectHeld(workID)
+			})
+
+			It("Checkpoint does not displace a newer renewal", func() {
+				rec := acquire(workID, "a", ttl)
+				deliver := holdWrite(func(ctx context.Context) error { return b.Checkpoint(ctx, rec, []byte("old"), ttl) })
+				succeed(b.Renew(ctx, rec, ttl))
+				deliver()
+				Expect(attachedTo()).To(Equal(f.granted[2]))
+			})
+
+			It("Renew does not displace a newer renewal", func() {
+				rec := acquire(workID, "a", ttl)
+				deliver := holdWrite(func(ctx context.Context) error { return b.Renew(ctx, rec, ttl) })
+				succeed(b.Renew(ctx, rec, ttl))
+				deliver()
+				Expect(attachedTo()).To(Equal(f.granted[2]))
+			})
+
+			It("Checkpoint takes effect when nothing was written since", func() {
+				rec := acquire(workID, "a", ttl)
+				deliver := holdWrite(func(ctx context.Context) error { return b.Checkpoint(ctx, rec, []byte("late"), ttl) })
+				Expect(deliver()).To(BeTrue())
+				Expect(readCheckpoint(rec).State).To(Equal([]byte("late")))
+			})
+		})
+
+		Context("when a write is sent again around an overlapping extension", func() {
+			// The sendAgainAround function runs outer. When its write has
+			// committed, inner runs up to its revoke, outer's write is sent again,
+			// and inner's revoke goes out after outer has returned.
+			sendAgainAround := func(outer, inner func() error) {
+				GinkgoHelper()
+				atRevoke, resume := make(chan struct{}), make(chan struct{})
+				innerResult := make(chan error, 1)
+				f.onReply = func() {
+					f.beforeRevoke = func() {
+						close(atRevoke)
+						select {
+						case <-resume:
+						case <-ctx.Done():
+						}
+					}
+					go func() { innerResult <- inner() }()
+					select {
+					case <-atRevoke:
+					case <-ctx.Done():
+					}
+					f.replyError = errResend
+				}
+				err := outer()
+				close(resume)
+				succeed(err)
+				select {
+				case err := <-innerResult:
+					succeed(err)
+				case <-ctx.Done():
+					Fail("the overlapping call did not return")
+				}
+			}
+
+			It("Renew keeps the lease held", func() {
+				rec := acquire(workID, "a", ttl)
+				sendAgainAround(
+					func() error { return b.Renew(ctx, rec, ttl) },
+					func() error { return b.Checkpoint(ctx, rec, []byte("s"), ttl) })
+				expectHeld(workID)
+				Expect(f.granted).To(HaveLen(3)) // Acquire, Renew, Checkpoint: Renew did not start again
+				succeed(b.Renew(ctx, rec, ttl))
+			})
+
+			It("Checkpoint keeps the lease held", func() {
+				rec := acquire(workID, "a", ttl)
+				sendAgainAround(
+					func() error { return b.Checkpoint(ctx, rec, []byte("s"), ttl) },
+					func() error { return b.Renew(ctx, rec, ttl) })
+				expectHeld(workID)
+				succeed(b.Renew(ctx, rec, ttl))
 			})
 		})
 
@@ -304,6 +445,15 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
 			Expect(timeToLive(f.granted[1])).To(Equal(revoked))
 			Expect(timeToLive(f.granted[2])).To(BeNumerically(">", 0))
+		})
+
+		It("revokes the lease that Checkpoint displaced when its write was sent twice", func() {
+			rec := acquire(workID, "a", ttl)
+			f.replyError = errResend
+			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
+			Expect(f.granted).To(HaveLen(2))
+			Expect(attachedTo()).To(Equal(f.granted[1]))
+			Expect(timeToLive(f.granted[0])).To(Equal(revoked))
 		})
 
 		It("revokes its own grant when the write's conditions fail", func() {
@@ -571,6 +721,29 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			Expect(updated).To(HaveSuffix("Z"))
 			Expect(at).To(BeTemporally(">=", start))
 			Expect(at).To(BeTemporally("<=", end))
+		})
+
+		It("keeps the renewal ID in the live key across checkpoints", func() {
+			expectRenewalID := func(grant int) {
+				GinkgoHelper()
+				resp, err := client.Get(ctx, prefix+"live/"+workID)
+				succeed(err)
+				Expect(resp.Kvs).To(HaveLen(1))
+				Expect(string(resp.Kvs[0].Value)).To(Equal(strconv.FormatInt(int64(f.granted[grant]), 16)))
+			}
+
+			rec := acquire(workID, "a", ttl)
+			expectRenewalID(0)
+			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
+			expectRenewalID(0)
+			succeed(b.Renew(ctx, rec, ttl))
+			expectRenewalID(2)
+			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
+			expectRenewalID(2)
+			_, err := client.Delete(ctx, prefix+"live/"+workID)
+			succeed(err)
+			succeed(b.Checkpoint(ctx, rec, []byte("s"), ttl))
+			expectRenewalID(4)
 		})
 
 		It("uses worklease/ when no prefix is given", func() {
