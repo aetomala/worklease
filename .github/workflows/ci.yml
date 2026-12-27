@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["**"]
 
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   GOTOOLCHAIN: local
@@ -16,10 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.x"
           check-latest: true
@@ -41,7 +44,7 @@ jobs:
           done
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.11.4
 
@@ -79,10 +82,10 @@ jobs:
       WORKLEASE_REQUIRE_POSTGRES: "1"
       WORKLEASE_TEST_POSTGRES_DRIVER: ${{ matrix.driver }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go }}
           check-latest: true
@@ -98,17 +101,23 @@ jobs:
         run: go test -race ./...
 
   etcd:
-    name: etcd (${{ matrix.minor }})
+    name: etcd (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - minor: "3.5"
+          - name: "3.5"
             image: v3.5.37
-          - minor: "3.6"
+            go: "1.26.x"
+          - name: "3.6"
             image: v3.6.18
-          - minor: "3.7"
+            go: "1.26.x"
+          - name: "3.7"
             image: v3.7.5
+            go: "1.26.x"
+          - name: "3.7, Go 1.27"
+            image: v3.7.5
+            go: "1.27.x"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -123,12 +132,12 @@ jobs:
       WORKLEASE_TEST_ETCD_ENDPOINTS: http://localhost:2379
       WORKLEASE_REQUIRE_ETCD: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.x"
+          go-version: ${{ matrix.go }}
           check-latest: true
           cache: true
 
@@ -158,10 +167,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.x"
           check-latest: true
@@ -186,12 +195,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.x"
           check-latest: true
