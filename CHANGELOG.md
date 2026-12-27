@@ -11,7 +11,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
-- `backend/etcd`: a production backend for etcd, created with `etcd.New(client, opts...)` and `etcd.WithPrefix` (#166, ADR-0021). It passes the same conformance and integration suites as the PostgreSQL backend. The README lists what to check before production use: the TTL, the checkpoint size, compaction and snapshot restores. The module's `go.mod` now requires `go.etcd.io/etcd/client/v3` v3.7.5, which brings gRPC and protobuf; a program that does not import `backend/etcd` does not compile them.
+- `backend/etcd`: a production backend for etcd, created with `etcd.New(client, opts...)` and `etcd.WithPrefix` (#166, ADR-0021). It passes the same conformance and integration suites as the PostgreSQL backend. The README lists what to check before production use: the TTL, client keepalive, a limit per request for short TTLs, the checkpoint size, compaction and snapshot restores. The module's `go.mod` now requires `go.etcd.io/etcd/client/v3` v3.7.5, which brings gRPC and protobuf; a program that does not import `backend/etcd` does not compile them.
 
 ### Changed
 

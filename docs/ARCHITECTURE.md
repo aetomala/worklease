@@ -739,7 +739,7 @@ deleted (ADR-0016, amended by ADR-0018).
 | Key | Holds |
 |---|---|
 | `fence/<workID>` | The holder ID. Its modification revision is the fencing token |
-| `live/<workID>` | The holder ID, attached to an etcd lease. The lease is held exactly while this key exists |
+| `live/<workID>` | The renewal ID: the ID of the etcd lease granted by the last `Acquire` or `Renew`, or by a `Checkpoint` that revived a lapsed lease. The key is attached to the etcd lease of the last write that extended it. The lease is held exactly while this key exists |
 | `exit/<workID>` | The declared exit. Absent until the current holder calls `Release` |
 | `prev/<workID>` | JSON: the previous holder's exit and ID |
 | `state/<workID>` | The checkpoint bytes. Absent when the state is nil or empty |
@@ -747,21 +747,25 @@ deleted (ADR-0016, amended by ADR-0018).
 
 Each write is one etcd transaction that commits only under the conditions below. When they fail,
 the method returns `ErrFenced` if the fence key does not match and `ErrLeaseExpired` otherwise;
-`Acquire` reads again instead, and `Sweep` skips the work ID.
+`Acquire`, `Checkpoint` and `Renew` read again first and decide from that read, and `Sweep` skips
+the work ID.
 
 | Method | Conditions | Writes |
 |---|---|---|
 | `Acquire` | `updated` unchanged since it was read, and no live key at that read | `fence`, `live`, `prev`, `updated`; deletes `exit` |
-| `Checkpoint` | fence matches, no `exit` key | `state`, `live`, `updated` |
-| `Renew` | fence matches, `live` exists | `live`, `updated` |
+| `Checkpoint` | fence matches, no `exit` key, `updated` unchanged since it was read | `state`, `live`, `updated` |
+| `Renew` | fence matches, `live` holds the renewal ID that was read | `live`, `updated` |
 | `Release` | fence matches, `live` exists | `exit`, `updated`; deletes `live` |
 | `Forget` | fence matches | deletes all six |
 | `Sweep` | `updated` unchanged since it was read, and no live key at that read | deletes all but `live` |
 
 **Extending a lease.** etcd keepalive ignores the TTL a caller asks for, so `Checkpoint` and `Renew`
 grant a new etcd lease, attach the live key to it in the write transaction, and revoke the lease
-that the same transaction reports as displaced. After a failed write they revoke nothing, because
-the write may have committed.
+that the write displaced. After a failed write they revoke nothing, because the write may have
+committed. The conditions above also refuse a write that arrives late: a `Checkpoint` whose call has
+returned cannot replace a newer one, and neither method can undo a newer renewal. `Checkpoint` writes
+the renewal ID that it read, so a `Renew` does not lose to it unless the lease had lapsed in
+between.
 
 **Reading first.** `Checkpoint`, `Renew` and `Release` check their conditions with a read before
 they write. etcd holds a read until the cluster has a leader, while a grant sent without a leader
@@ -1548,6 +1552,8 @@ make ci   # lint, fmt, tidy, build, test, test-pgx, examples (vet and build), vu
 **R12 — PostgreSQL isolation level.** Every backend statement runs at the session's `default_transaction_isolation`. The backend requires READ COMMITTED, the PostgreSQL default (#89). Under REPEATABLE READ or SERIALIZABLE, a contended `Acquire`, and racing `Renew` or `Release` calls, fail with SQLSTATE 40001 instead of returning `ErrLeaseHeld` or succeeding, so `WithWaitForLease` stops waiting and `pool` backs off as if on failure. Fencing is unaffected: a serialization failure never reports success. The backend does not check the level; pin it per role (see the `backend/postgres` package documentation).
 
 **R13 — An etcd leader change can use up a short lease window.** A request in flight when the leader fails can take the server's request timeout to fail: 5 seconds plus twice the election timeout, 7 seconds by default. A renewal can take longer than one request timeout, because it may wait for the election first; in tests with default settings it took up to 17 seconds on a busy machine. If the TTL minus the renewal interval is not longer than that, the holder's window can close before a renewal succeeds. Fencing is unaffected. Choose a TTL that leaves room for a retry; the README gives an example.
+
+**R14 — An etcd node that stops answering can cost every lease.** The etcd client sends requests to the cluster's nodes in turn. If a node freezes while its connections stay open, a client without keepalive does not notice and keeps using it. A renewal takes several requests, so renewals get stuck until the holder's window closes. A longer TTL only delays this. Fencing is unaffected. Set `DialKeepAliveTime` and `DialKeepAliveTimeout` on the client, as the README example does; the caller owns the client, so the backend cannot do it. Keepalive needs about 13 seconds to drop such a node, so a TTL below 30 seconds also needs the limit per request that the README shows.
 
 ---
 
