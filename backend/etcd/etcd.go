@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,7 +94,7 @@ func New(client *clientv3.Client, opts ...Option) (backend.Backend, error) {
 // The workKeys type names the six keys of one work ID.
 type workKeys struct {
 	fence   string // Holder ID; its mod revision is the fencing token
-	live    string // Holder ID, attached to an etcd lease; exists while the lease is held
+	live    string // Renewal ID, attached to an etcd lease; exists while the lease is held
 	exit    string // Declared exit; exists only after the current holder declared one
 	prev    string // Previous holder's exit and ID, as JSON
 	state   string // Checkpoint bytes; absent when the state is nil or empty
@@ -187,6 +189,12 @@ func timestamp() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
 
+// The renewalID function returns the value of a live key for the renewal that
+// was granted the etcd lease id. It is a stored format.
+func renewalID(id clientv3.LeaseID) string {
+	return strconv.FormatInt(int64(id), 16)
+}
+
 // The parseExit function maps stored exit text to an ExitMode. Unknown text maps
 // to ExitExpired, the cautious answer.
 func parseExit(text string) backend.ExitMode {
@@ -229,13 +237,12 @@ func (b *etcdBackend) revoke(ctx context.Context, id clientv3.LeaseID) {
 
 // The revokeDisplaced method revokes the etcd lease that live, the previous
 // value of a live key, was attached to. It does nothing if live is nil or
-// attached to own: the client can send a committed write again, and the second
-// copy then displaces the first one's value.
-func (b *etcdBackend) revokeDisplaced(ctx context.Context, live *mvccpb.KeyValue, own clientv3.LeaseID) {
+// attached to no lease.
+func (b *etcdBackend) revokeDisplaced(ctx context.Context, live *mvccpb.KeyValue) {
 	if live == nil {
 		return
 	}
-	if id := clientv3.LeaseID(live.Lease); id != clientv3.NoLease && id != own {
+	if id := clientv3.LeaseID(live.Lease); id != clientv3.NoLease {
 		b.revoke(ctx, id)
 	}
 }
@@ -244,7 +251,7 @@ func (b *etcdBackend) revokeDisplaced(ctx context.Context, live *mvccpb.KeyValue
 // transaction deleted. The first response in resp must be that delete.
 func (b *etcdBackend) revokeDeleted(ctx context.Context, resp *clientv3.TxnResponse) {
 	for _, live := range resp.Responses[0].GetResponseDeleteRange().PrevKvs {
-		b.revokeDisplaced(ctx, live, clientv3.NoLease)
+		b.revokeDisplaced(ctx, live)
 	}
 }
 
@@ -341,7 +348,7 @@ func (b *etcdBackend) Acquire(ctx context.Context, workID, holderID string, ttl 
 			If(atRevision(k.updated, revisionOf(updated))).
 			Then(
 				clientv3.OpPut(k.fence, holderID),
-				clientv3.OpPut(k.live, holderID, clientv3.WithLease(leaseID)),
+				clientv3.OpPut(k.live, renewalID(leaseID), clientv3.WithLease(leaseID)),
 				clientv3.OpDelete(k.exit),
 				clientv3.OpPut(k.prev, string(prevJSON)),
 				clientv3.OpPut(k.updated, timestamp()),
@@ -359,85 +366,164 @@ func (b *etcdBackend) Acquire(ctx context.Context, workID, holderID string, ttl 
 // Checkpoint stores state and extends the lease by ttl. Returns ErrFenced if the
 // record no longer matches the stored lease, and ErrLeaseExpired, without
 // writing, if the holder has declared an exit with Release. A lease that lapsed
-// with no declared exit and no successor is revived. An error from the client
-// does not mean that nothing was written.
+// with no declared exit and no successor is revived. If another call changes the
+// work ID between the read and the write, Checkpoint reads and decides again. An
+// error from the client does not mean that nothing was written: the write can
+// still arrive, and it then commits only if nothing else was written since.
 func (b *etcdBackend) Checkpoint(ctx context.Context, record backend.LeaseRecord, state []byte, ttl time.Duration) error {
-	k := b.keys(record.WorkID)
-	writeState := clientv3.OpDelete(k.state)
-	if len(state) > 0 {
-		writeState = clientv3.OpPut(k.state, string(state))
-	}
-	return b.extend(ctx, "Checkpoint", record, ttl, absent(k.exit), writeState)
-}
+	const op = "Checkpoint"
 
-// Renew extends the lease by ttl. Returns ErrFenced if the record no longer
-// matches the stored lease, and ErrLeaseExpired if the lease has expired or was
-// released. An error from the client does not mean that nothing was written.
-func (b *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, ttl time.Duration) error {
-	return b.extend(ctx, "Renew", record, ttl, exists(b.key(kindLive, record.WorkID)))
-}
-
-// The extend method attaches the live key of record to a new etcd lease of ttl
-// and applies the extra writes, all in one transaction. That transaction
-// commits only if the record still owns the work ID and condition holds.
-// Otherwise extend returns the reason from lostReason.
-func (b *etcdBackend) extend(ctx context.Context, op string, record backend.LeaseRecord, ttl time.Duration, condition clientv3.Cmp, extra ...clientv3.Op) error {
 	// ===== STEP 1: Check Context =====
 	if err := ctx.Err(); err != nil {
 		return wrapErr(ctx, op, err)
 	}
 
-	// ===== STEP 2: Check the Conditions With a Read =====
-	// The write checks them again. This read comes first because etcd holds a
-	// read until a leader is elected, while a grant sent without a leader can
-	// wait for the whole request timeout.
 	k := b.keys(record.WorkID)
-	conditions := append(ownedBy(k.fence, record), condition)
-	read, err := b.client.Txn(ctx).
-		If(conditions...).
-		Then(clientv3.OpGet(k.fence)).
-		Else(clientv3.OpGet(k.fence)).
-		Commit()
-	if err != nil {
-		return wrapErr(ctx, op, err)
-	}
-	if !read.Succeeded {
-		return lostReason(read, record)
+	conditions := append(ownedBy(k.fence, record), absent(k.exit))
+	writeState := clientv3.OpDelete(k.state)
+	if len(state) > 0 {
+		writeState = clientv3.OpPut(k.state, string(state))
 	}
 
-	// ===== STEP 3: Grant a New etcd Lease =====
-	grant, err := b.client.Grant(ctx, leaseSeconds(ttl))
-	if err != nil {
+	for {
+		// ===== STEP 2: Read the Work ID =====
+		// The read comes before the grant because etcd holds a read until a
+		// leader is elected, while a grant sent without a leader can wait for
+		// the whole request timeout.
+		read, err := b.client.Txn(ctx).
+			If(conditions...).
+			Then(clientv3.OpGet(k.live), clientv3.OpGet(k.updated)).
+			Else(clientv3.OpGet(k.fence)).
+			Commit()
+		if err != nil {
+			return wrapErr(ctx, op, err)
+		}
+		if !read.Succeeded {
+			return lostReason(read, record)
+		}
+		live, updated := keyValue(read, 0), keyValue(read, 1)
+
+		// ===== STEP 3: Grant a New etcd Lease =====
+		grant, err := b.client.Grant(ctx, leaseSeconds(ttl))
+		if err != nil {
+			return wrapErr(ctx, op, err)
+		}
+
+		// ===== STEP 4: Write if Nothing Changed Since the Read =====
+		// The renewal ID that was read goes back into the live key, so an
+		// overlapping Renew does not lose to this write.
+		id := renewalID(grant.ID)
+		if live != nil {
+			id = string(live.Value)
+		}
+		write, err := b.client.Txn(ctx).
+			If(slices.Concat(conditions, []clientv3.Cmp{atRevision(k.updated, revisionOf(updated))})...).
+			Then(
+				clientv3.OpPut(k.live, id, clientv3.WithLease(grant.ID)),
+				clientv3.OpPut(k.updated, timestamp()),
+				writeState,
+			).
+			Else(clientv3.OpGet(k.live)).
+			Commit()
+		if err != nil {
+			// The write may have committed, or still arrive, so the new lease
+			// may carry the live key. Revoking it would end a healthy lease; an
+			// unused one ends by itself.
+			return wrapErr(ctx, op, err)
+		}
+		if !write.Succeeded {
+			// The live key can be attached to this pass's own lease: the write
+			// was sent twice, and the second copy found the first one committed.
+			if current := keyValue(write, 0); current == nil || clientv3.LeaseID(current.Lease) != grant.ID {
+				b.revoke(ctx, grant.ID)
+				continue
+			}
+		}
+
+		// ===== STEP 5: Revoke the Lease the Write Displaced =====
+		b.revokeDisplaced(ctx, live)
+		if ttl <= 0 {
+			b.revoke(ctx, grant.ID)
+		}
+		return nil
+	}
+}
+
+// Renew extends the lease by ttl. Returns ErrFenced if the record no longer
+// matches the stored lease, and ErrLeaseExpired if the lease has expired or was
+// released. If another renewal is written between the read and the write, Renew
+// reads and decides again; an overlapping Checkpoint does not cause that. An
+// error from the client does not mean that nothing was written: the write can
+// still arrive, and it then commits only if no other renewal was written since.
+func (b *etcdBackend) Renew(ctx context.Context, record backend.LeaseRecord, ttl time.Duration) error {
+	const op = "Renew"
+
+	// ===== STEP 1: Check Context =====
+	if err := ctx.Err(); err != nil {
 		return wrapErr(ctx, op, err)
 	}
 
-	// ===== STEP 4: Move the Live Key to It =====
-	writes := append([]clientv3.Op{
-		clientv3.OpPut(k.live, record.HolderID, clientv3.WithLease(grant.ID), clientv3.WithPrevKV()),
-		clientv3.OpPut(k.updated, timestamp()),
-	}, extra...)
-	write, err := b.client.Txn(ctx).
-		If(conditions...).
-		Then(writes...).
-		Else(clientv3.OpGet(k.fence)).
-		Commit()
-	if err != nil {
-		// The write may have committed, so the new lease may already carry the
-		// live key. Revoking it would end a healthy lease; an unused one ends
-		// by itself.
-		return wrapErr(ctx, op, err)
-	}
-	if !write.Succeeded {
-		b.revoke(ctx, grant.ID)
-		return lostReason(write, record)
-	}
+	k := b.keys(record.WorkID)
+	owned := ownedBy(k.fence, record)
 
-	// ===== STEP 5: Revoke the Lease the Write Displaced =====
-	b.revokeDisplaced(ctx, write.Responses[0].GetResponsePut().PrevKv, grant.ID)
-	if ttl <= 0 {
-		b.revoke(ctx, grant.ID)
+	for {
+		// ===== STEP 2: Read the Renewal ID =====
+		// The read comes before the grant because etcd holds a read until a
+		// leader is elected, while a grant sent without a leader can wait for
+		// the whole request timeout.
+		read, err := b.client.Txn(ctx).
+			If(slices.Concat(owned, []clientv3.Cmp{exists(k.live)})...).
+			Then(clientv3.OpGet(k.live)).
+			Else(clientv3.OpGet(k.fence)).
+			Commit()
+		if err != nil {
+			return wrapErr(ctx, op, err)
+		}
+		if !read.Succeeded {
+			return lostReason(read, record)
+		}
+		last := string(keyValue(read, 0).Value)
+
+		// ===== STEP 3: Grant a New etcd Lease =====
+		grant, err := b.client.Grant(ctx, leaseSeconds(ttl))
+		if err != nil {
+			return wrapErr(ctx, op, err)
+		}
+
+		// ===== STEP 4: Write if No Other Renewal Came First =====
+		// The condition fails on a missing live key. It does not compare the
+		// updated key: a renewal must not lose to the holder's own checkpoints.
+		id := renewalID(grant.ID)
+		write, err := b.client.Txn(ctx).
+			If(slices.Concat(owned, []clientv3.Cmp{clientv3.Compare(clientv3.Value(k.live), "=", last)})...).
+			Then(
+				clientv3.OpPut(k.live, id, clientv3.WithLease(grant.ID), clientv3.WithPrevKV()),
+				clientv3.OpPut(k.updated, timestamp()),
+			).
+			Else(clientv3.OpGet(k.live)).
+			Commit()
+		if err != nil {
+			// The write may have committed, or still arrive, so the new lease
+			// may carry the live key. Revoking it would end a healthy lease; an
+			// unused one ends by itself.
+			return wrapErr(ctx, op, err)
+		}
+
+		// ===== STEP 5: Revoke the Lease the Write Displaced =====
+		if write.Succeeded {
+			b.revokeDisplaced(ctx, write.Responses[0].GetResponsePut().PrevKv)
+		} else if current := keyValue(write, 0); current == nil || string(current.Value) != id {
+			b.revoke(ctx, grant.ID)
+			continue
+		}
+		// A live key with this pass's own ID means that the write was sent twice
+		// and the first copy committed. The lease it displaced is not known here
+		// and ends by itself.
+		if ttl <= 0 {
+			b.revoke(ctx, grant.ID)
+		}
+		return nil
 	}
-	return nil
 }
 
 // Release records mode as the holder's declared exit and frees the lease at

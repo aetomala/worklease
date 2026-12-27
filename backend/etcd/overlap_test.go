@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -561,7 +562,7 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			delete(all, "updated/w")
 			Expect(all).To(Equal(map[string]stored{
 				"fence/w": {"b", false},
-				"live/w":  {"b", true},
+				"live/w":  {strconv.FormatInt(int64(f.granted[len(f.granted)-1]), 16), true},
 				"prev/w":  {`{"exit":"finished","holderID":"a"}`, false},
 				"state/w": {"\x00raw", false},
 			}))
