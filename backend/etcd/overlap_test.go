@@ -164,6 +164,46 @@ var _ = Describe("Backend (etcd) with faults", func() {
 			})
 		})
 
+		Context("when two other calls come first", func() {
+			// The beforeTwoWrites function runs call before each of the next two
+			// writes of the call under test. It sets the second one only after the
+			// first has run, because the writes of call would use it up.
+			beforeTwoWrites := func(call func()) {
+				f.beforeWrite = func() {
+					call()
+					f.beforeWrite = call
+				}
+			}
+
+			It("Checkpoint succeeds on the third pass", func() {
+				rec := acquire(workID, "a", ttl)
+				beforeTwoWrites(func() { succeed(b.Checkpoint(ctx, rec, []byte("inner"), ttl)) })
+				succeed(b.Checkpoint(ctx, rec, []byte("outer"), ttl))
+				Expect(f.granted).To(HaveLen(6)) // Acquire, three passes, two inner calls
+				Expect(readCheckpoint(rec).State).To(Equal([]byte("outer")))
+				expectHeld(workID)
+			})
+
+			It("Renew succeeds on the third pass", func() {
+				rec := acquire(workID, "a", ttl)
+				beforeTwoWrites(func() { succeed(b.Renew(ctx, rec, ttl)) })
+				succeed(b.Renew(ctx, rec, ttl))
+				Expect(f.granted).To(HaveLen(6)) // Acquire, three passes, two inner calls
+				Expect(attachedTo()).To(Equal(f.granted[5]))
+				expectHeld(workID)
+			})
+
+			It("Acquire succeeds on the third pass", func() {
+				beforeTwoWrites(func() {
+					succeed(b.Release(ctx, acquire(workID, "b", ttl), backend.ExitFinished))
+				})
+				acquire(workID, "a", ttl)
+				Expect(f.granted).To(HaveLen(3)) // One for all passes, two inner calls
+				Expect(attachedTo()).To(Equal(f.granted[0]))
+				expectHeld(workID)
+			})
+		})
+
 		Context("when Forget runs inside another call", func() {
 			It("makes Checkpoint return ErrFenced", func() {
 				rec := acquire(workID, "a", ttl)
